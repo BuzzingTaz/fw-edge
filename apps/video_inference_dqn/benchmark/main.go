@@ -1,0 +1,419 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"log"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+)
+
+type StreamConfig struct {
+	StreamID     string `json:"stream_id"`
+	VideoPath    string `json:"video_path"`
+	AssignedNode string `json:"assigned_node"`
+}
+
+type Config struct {
+	SchedulerAddr string         `json:"scheduler_addr"`
+	Streams       []StreamConfig `json:"streams"`
+}
+
+var (
+	configPath  = flag.String("config", "benchmark_config.json", "Path to benchmark config file")
+	duration    = flag.Int("duration", 60, "Benchmark duration in seconds")
+	fps         = flag.Float64("fps", 30.0, "Target FPS per stream (e.g. 4.0 for 80 FPS total across 20 streams)")
+	numStreams  = flag.Int("streams", 0, "Number of concurrent streams (0 = all streams in config; >len(config) clones entries)")
+	warmup      = flag.Int("warmup", 10, "Seconds at start excluded from percentile statistics")
+	perFrameCSV = flag.String("out", "", "Optional per-frame CSV path (stream_id,send_ms,recv_ms,e2e_ms,in_window)")
+	summaryPath = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
+	jitterStart = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
+	jpegDir     = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
+)
+
+// Per-frame latency samples (only frames sent after warmup)
+type sample struct {
+	streamID string
+	sendMs   int64
+	recvMs   int64
+	e2e      int64
+	inWindow bool
+}
+
+var (
+	samplesMu  sync.Mutex
+	samples    []sample
+	runStartMs int64
+	sentInWin  int64
+)
+
+// Statistics tracking
+var (
+	totalSent    int64
+	totalRecv    int64
+	totalDropped int64
+	latencySumMs int64
+	latencyCount int64
+	maxLatencyMs int64
+)
+
+func generateMockJPEG() []byte {
+	img := image.NewRGBA(image.Rect(0, 0, 640, 480))
+	// Draw a solid dark background with a random colored circle to simulate movement
+	bgColor := color.RGBA{30, 30, 30, 255}
+	for x := 0; x < 640; x++ {
+		for y := 0; y < 480; y++ {
+			img.Set(x, y, bgColor)
+		}
+	}
+
+	// Draw simulated object
+	circleColor := color.RGBA{
+		uint8(100 + rand.Intn(155)),
+		uint8(100 + rand.Intn(155)),
+		uint8(100 + rand.Intn(155)),
+		255,
+	}
+	cx, cy, r := 320+rand.Intn(100)-50, 240+rand.Intn(100)-50, 40
+	for x := cx - r; x <= cx+r; x++ {
+		for y := cy - r; y <= cy+r; y++ {
+			if (x-cx)*(x-cx)+(y-cy)*(y-cy) <= r*r {
+				img.Set(x, y, circleColor)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	jpeg.Encode(&buf, img, &jpeg.Options{Quality: 75})
+	return buf.Bytes()
+}
+
+func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf StreamConfig, frames [][]byte, wg *sync.WaitGroup) {
+	defer wg.Done()
+
+	stream, err := client.StreamFrames(ctx)
+	if err != nil {
+		log.Printf("[%s] Failed to establish gRPC stream: %v", streamConf.StreamID, err)
+		return
+	}
+	defer stream.CloseSend()
+
+	log.Printf("[%s] Started streaming (pinned to %s)...", streamConf.StreamID, streamConf.AssignedNode)
+
+	// Receiver loop
+	go func() {
+		for {
+			res, err := stream.Recv()
+			if err == io.EOF {
+				return
+			}
+			if err != nil {
+				// Don't log read errors if context is cancelled
+				if ctx.Err() == nil {
+					log.Printf("[%s] Stream recv error: %v", streamConf.StreamID, err)
+				}
+				return
+			}
+
+			atomic.AddInt64(&totalRecv, 1)
+			if res.StageTs != nil && res.StageTs.ClientCaptureMs > 0 {
+				nowMs := time.Now().UnixMilli()
+				e2e := nowMs - res.StageTs.ClientCaptureMs
+				inWin := res.StageTs.ClientCaptureMs >= runStartMs+int64(*warmup)*1000
+				samplesMu.Lock()
+				samples = append(samples, sample{streamConf.StreamID, res.StageTs.ClientCaptureMs, nowMs, e2e, inWin})
+				samplesMu.Unlock()
+				atomic.AddInt64(&latencySumMs, e2e)
+				atomic.AddInt64(&latencyCount, 1)
+
+				for {
+					currMax := atomic.LoadInt64(&maxLatencyMs)
+					if e2e <= currMax || atomic.CompareAndSwapInt64(&maxLatencyMs, currMax, e2e) {
+						break
+					}
+				}
+			}
+		}
+	}()
+
+	// Sender loop (configurable target FPS per stream)
+	targetFPS := *fps
+	if targetFPS <= 0 {
+		targetFPS = 30.0
+	}
+	interval := time.Duration(float64(time.Second) / targetFPS)
+	// Random phase offset so independent cameras do not all fire on the same tick
+	if *jitterStart {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(rand.Int63n(int64(interval)))):
+		}
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	frameCounter := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			frameCounter++
+			frameID := fmt.Sprintf("%s-frame-%d-%d", streamConf.StreamID, frameCounter, time.Now().UnixNano())
+			captureTime := time.Now().UnixMilli()
+
+			jpegData := frames[(frameCounter-1)%len(frames)]
+			frame := &pb.ClientFrame{
+				JpegData:           jpegData,
+				StreamId:           streamConf.StreamID,
+				FrameId:            frameID,
+				CaptureTimestampMs: captureTime,
+				StageTs: &pb.StageTimestamps{
+					ClientCaptureMs: captureTime,
+				},
+			}
+
+			if err := stream.Send(frame); err != nil {
+				log.Printf("[%s] Send failed: %v", streamConf.StreamID, err)
+				atomic.AddInt64(&totalDropped, 1)
+				return
+			}
+			atomic.AddInt64(&totalSent, 1)
+			if captureTime >= runStartMs+int64(*warmup)*1000 {
+				atomic.AddInt64(&sentInWin, 1)
+			}
+		}
+	}
+}
+
+func main() {
+	flag.Parse()
+
+	// Load configuration
+	data, err := os.ReadFile(*configPath)
+	if err != nil {
+		log.Fatalf("Failed to read config file: %v", err)
+	}
+
+	var conf Config
+	if err := json.Unmarshal(data, &conf); err != nil {
+		log.Fatalf("Failed to parse config JSON: %v", err)
+	}
+
+	log.Printf("Starting benchmark dials to %s with %d streams...", conf.SchedulerAddr, len(conf.Streams))
+
+	// Establish global gRPC connection
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, err := grpc.DialContext(ctx, conf.SchedulerAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithBlock(),
+	)
+	cancel()
+	if err != nil {
+		log.Fatalf("Failed to connect to scheduler gRPC server: %v", err)
+	}
+	defer conn.Close()
+
+	client := pb.NewSchedulerStreamClient(conn)
+
+	// Frames: real JPEGs from -jpeg-dir if given, else one pre-generated synthetic frame.
+	// If -jpeg-dir contains sub-folders (one per video), stream k plays sub-folder k (mod count),
+	// like independent cameras; otherwise every stream cycles through the same *.jpg files.
+	loadDir := func(dir string) [][]byte {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.jpg"))
+		sort.Strings(files)
+		var out [][]byte
+		for _, f := range files {
+			if b, err := os.ReadFile(f); err == nil {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+	var frameSets [][][]byte
+	if *jpegDir != "" {
+		entries, _ := os.ReadDir(*jpegDir)
+		var subs []string
+		for _, e := range entries {
+			if e.IsDir() {
+				subs = append(subs, filepath.Join(*jpegDir, e.Name()))
+			}
+		}
+		sort.Strings(subs)
+		for _, d := range subs {
+			if fs := loadDir(d); len(fs) > 0 {
+				frameSets = append(frameSets, fs)
+				log.Printf("Video %d: %d frames from %s", len(frameSets), len(fs), d)
+			}
+		}
+		if len(frameSets) == 0 {
+			if fs := loadDir(*jpegDir); len(fs) > 0 {
+				frameSets = append(frameSets, fs)
+				log.Printf("Loaded %d real JPEG frames from %s", len(fs), *jpegDir)
+			}
+		}
+	}
+	if len(frameSets) == 0 {
+		mockJPEG := generateMockJPEG()
+		frameSets = [][][]byte{{mockJPEG}}
+		log.Printf("Using synthetic mock JPEG payload size: %d bytes", len(mockJPEG))
+	}
+
+	// Select N streams (clone config entries if N exceeds config length)
+	streams := conf.Streams
+	if *numStreams > 0 && len(conf.Streams) > 0 {
+		streams = make([]StreamConfig, 0, *numStreams)
+		for i := 0; i < *numStreams; i++ {
+			sc := conf.Streams[i%len(conf.Streams)]
+			if i >= len(conf.Streams) {
+				sc.StreamID = fmt.Sprintf("%s-c%d", sc.StreamID, i)
+			}
+			streams = append(streams, sc)
+		}
+	}
+	log.Printf("Running %d streams at %.1f fps each for %ds (warmup %ds excluded from stats)", len(streams), *fps, *duration, *warmup)
+	runStartMs = time.Now().UnixMilli()
+
+	runCtx, runCancel := context.WithTimeout(context.Background(), time.Duration(*duration)*time.Second)
+	defer runCancel()
+
+	var wg sync.WaitGroup
+	for i, streamConf := range streams {
+		wg.Add(1)
+		go runStream(runCtx, client, streamConf, frameSets[i%len(frameSets)], &wg)
+	}
+
+	// Statistics reporter
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+
+		var lastSent int64
+		var lastRecv int64
+		lastTime := time.Now()
+
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				now := time.Now()
+				elapsed := now.Sub(lastTime).Seconds()
+				lastTime = now
+
+				sent := atomic.LoadInt64(&totalSent)
+				recv := atomic.LoadInt64(&totalRecv)
+				dropped := atomic.LoadInt64(&totalDropped)
+				latSum := atomic.LoadInt64(&latencySumMs)
+				latCount := atomic.LoadInt64(&latencyCount)
+				maxLat := atomic.SwapInt64(&maxLatencyMs, 0) // Reset max latency window
+
+				sendFPS := float64(sent-lastSent) / elapsed
+				recvFPS := float64(recv-lastRecv) / elapsed
+				lastSent = sent
+				lastRecv = recv
+
+				avgLat := 0.0
+				if latCount > 0 {
+					avgLat = float64(latSum) / float64(latCount)
+				}
+
+				fmt.Printf("[BENCHMARK] Elapsed: %.1fs | Sent: %d (%.1f fps) | Recv: %d (%.1f fps) | Dropped: %d | Avg Latency: %.1fms | Max Window Latency: %dms\n",
+					elapsed, sent, sendFPS, recv, recvFPS, dropped, avgLat, maxLat)
+			}
+		}
+	}()
+
+	wg.Wait()
+	// Allow in-flight results to drain briefly
+	time.Sleep(2 * time.Second)
+	writeResults(len(streams))
+	log.Println("Benchmark run completed successfully.")
+}
+
+func percentile(sorted []int64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(p/100.0*float64(len(sorted)-1) + 0.5)
+	return float64(sorted[idx])
+}
+
+func writeResults(nStreams int) {
+	samplesMu.Lock()
+	defer samplesMu.Unlock()
+
+	if *perFrameCSV != "" {
+		if f, err := os.Create(*perFrameCSV); err == nil {
+			var b strings.Builder
+			b.WriteString("stream_id,send_ms,recv_ms,e2e_ms,in_window\n")
+			for _, x := range samples {
+				fmt.Fprintf(&b, "%s,%d,%d,%d,%t\n", x.streamID, x.sendMs, x.recvMs, x.e2e, x.inWindow)
+			}
+			f.WriteString(b.String())
+			f.Close()
+		} else {
+			log.Printf("could not write %s: %v", *perFrameCSV, err)
+		}
+	}
+
+	var lat []int64
+	for _, x := range samples {
+		if x.inWindow {
+			lat = append(lat, x.e2e)
+		}
+	}
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	win := float64(*duration - *warmup)
+	if win <= 0 {
+		win = float64(*duration)
+	}
+	sent := atomic.LoadInt64(&sentInWin)
+	recv := int64(len(lat))
+	lossPct := 0.0
+	if sent > 0 {
+		lossPct = 100.0 * float64(sent-recv) / float64(sent)
+		if lossPct < 0 {
+			lossPct = 0
+		}
+	}
+	sum := map[string]interface{}{
+		"streams":        nStreams,
+		"fps_per_stream": *fps,
+		"duration_s":     *duration,
+		"warmup_s":       *warmup,
+		"sent_in_window": sent,
+		"recv_in_window": recv,
+		"loss_pct":       lossPct,
+		"goodput_fps":    float64(recv) / win,
+		"p50_ms":         percentile(lat, 50),
+		"p95_ms":         percentile(lat, 95),
+		"p99_ms":         percentile(lat, 99),
+	}
+	if len(lat) > 0 {
+		sum["max_ms"] = lat[len(lat)-1]
+	}
+	js, _ := json.MarshalIndent(sum, "", "  ")
+	fmt.Printf("[SUMMARY] %s\n", string(js))
+	if *summaryPath != "" {
+		os.WriteFile(*summaryPath, js, 0644)
+	}
+}

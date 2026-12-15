@@ -1,0 +1,114 @@
+# DQN app only. Does not start video_inference_jetson.
+# Host networking matches the ports the scheduler and compute processes dial.
+
+services:
+  clientif:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: clientif
+    network_mode: host
+    command:
+      - ./service
+      - -use-grpc=true
+      - -scheduler-grpc=127.0.0.1:9998
+      - -scheduler-url=ws://127.0.0.1:9998
+    environment:
+      - APP_ID=video_inference_dqn
+      - COMPONENT_ID=clientif
+
+  scheduler:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: scheduler
+    network_mode: host
+    command:
+      - ./service
+      - -node1-addr=127.0.0.1:9997
+      - -node2-addr=127.0.0.1:9995
+      - -node3-addr=127.0.0.1:9993
+      - -dqn-addr=http://127.0.0.1:5010
+      - -policy=-1
+      - -epsilon=0
+      - -epsilon-min=0
+    environment:
+      - APP_ID=video_inference_dqn
+      - COMPONENT_ID=scheduler
+    depends_on:
+      - dqn
+
+  dqn:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile.python
+    network_mode: host
+    working_dir: /app
+    command: ["python3", "apps/video_inference_dqn/scheduler/dqn_service.py", "--eval"]
+    environment:
+      - DQN_EPSILON=0
+
+  compute1:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: compute
+    network_mode: host
+    command: ["./service", "-port=9997", "-udp-port=5000", "-tracker-port=5005"]
+
+  compute1-py:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile.python
+    network_mode: host
+    working_dir: /app
+    command:
+      - python3
+      - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
+      - --tcp-port=5000
+      - --tracker-port=5005
+
+  compute2:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: compute
+    network_mode: host
+    command: ["./service", "-port=9995", "-udp-port=5001", "-tracker-port=5006"]
+
+  compute2-py:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile.python
+    network_mode: host
+    working_dir: /app
+    command:
+      - python3
+      - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
+      - --tcp-port=5001
+      - --tracker-port=5006
+
+  compute3:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: compute
+    network_mode: host
+    command: ["./service", "-port=9993", "-udp-port=5002", "-tracker-port=5007"]
+
+  compute3-py:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile.python
+    network_mode: host
+    working_dir: /app
+    command:
+      - python3
+      - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
+      - --tcp-port=5002
+      - --tracker-port=5007

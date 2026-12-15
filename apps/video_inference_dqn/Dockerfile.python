@@ -1,0 +1,17 @@
+# DQN sidecar and the YOLO TCP worker. Both are Python.
+# The Go compute process is built from Dockerfile.
+
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+RUN pip install --upgrade pip && \
+    pip install grpcio protobuf torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip install opencv-python-headless ultralytics
+
+COPY apps/video_inference_dqn/ ./apps/video_inference_dqn/
