@@ -45,6 +45,8 @@ func main() {
 		*nodeID = hostname
 	}
 
+	useHostProcSys()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -55,19 +57,38 @@ func main() {
 	}
 	defer nc.Close()
 
+	board := &boardReader{}
+	go board.runTegrastats(ctx, *interval)
+
 	slog.Info("Resource Monitor started", "node_id", *nodeID, "interval", *interval)
 
 	ticker := time.NewTicker(*interval)
 	defer ticker.Stop()
 
-	// Initial CPU times to get percentage later
+	// Initial CPU times so the next percent is a delta.
 	cpu.Percent(0, false)
 
+	var published int
 	for {
 		select {
 		case <-ticker.C:
-			metrics := collectMetrics()
+			metrics := collectMetrics(board)
 			publishMetrics(nc, metrics)
+			published++
+			if published%60 == 0 {
+				slog.Info("Resource sample",
+					"node_id", metrics.NodeId,
+					"source", metrics.StatsSource,
+					"jetson", metrics.JetsonStatsOk,
+					"cpu_percent", metrics.CpuPercent,
+					"memory_percent", metrics.MemoryPercent,
+					"gpu_percent", metrics.GetGpuPercent(),
+					"temp_c", metrics.GetTemperatureC(),
+					"power_mw", metrics.GetPowerMw(),
+					"cpu_mhz", metrics.GetCpuClockMhz(),
+					"gpu_mhz", metrics.GetGpuClockMhz(),
+				)
+			}
 		case <-ctx.Done():
 			slog.Info("Shutting down Resource Monitor...")
 			return
@@ -75,24 +96,57 @@ func main() {
 	}
 }
 
-func collectMetrics() *pb.ResourceMetrics {
+func collectMetrics(board *boardReader) *pb.ResourceMetrics {
 	metrics := &pb.ResourceMetrics{
-		NodeId: *nodeID,
+		NodeId:       *nodeID,
+		SampleUnixMs: time.Now().UnixMilli(),
 	}
 
-	// Get CPU
-	cpuPercents, err := cpu.Percent(0, false)
-	if err == nil && len(cpuPercents) > 0 {
+	if cpuPercents, err := cpu.Percent(0, false); err == nil && len(cpuPercents) > 0 {
 		metrics.CpuPercent = float32(cpuPercents[0])
 	}
-
-	// Get Memory
-	v, err := mem.VirtualMemory()
-	if err == nil {
+	if v, err := mem.VirtualMemory(); err == nil {
 		metrics.MemoryPercent = float32(v.UsedPercent)
 	}
 
+	sample, source, at := board.latest()
+	fresh := !at.IsZero() && time.Since(at) < 5*time.Second
+	if !fresh || !sample.Jetson {
+		if sysSample, ok := readSysfs(); ok {
+			sample = sysSample
+			source = "sysfs"
+		}
+	}
+	applyJetson(metrics, sample, source)
 	return metrics
+}
+
+func applyJetson(metrics *pb.ResourceMetrics, sample jetsonSample, source string) {
+	if !sample.Jetson {
+		return
+	}
+	metrics.JetsonStatsOk = true
+	metrics.StatsSource = source
+	setF32(&metrics.GpuPercent, sample.HasGPU, sample.GPUPercent)
+	setF32(&metrics.RamUsedMb, sample.HasRAM, sample.RAMUsedMB)
+	setF32(&metrics.RamTotalMb, sample.HasRAM, sample.RAMTotalMB)
+	setF32(&metrics.TemperatureC, sample.HasTemp, sample.TempC)
+	setF32(&metrics.GpuTemperatureC, sample.HasGPUTemp, sample.GPUTempC)
+	setF32(&metrics.PowerMw, sample.HasPower, sample.PowerMW)
+	setF32(&metrics.CpuClockMhz, sample.HasCPUClock, sample.CPUClockMHz)
+	setF32(&metrics.GpuClockMhz, sample.HasGPUClock, sample.GPUClockMHz)
+	setF32(&metrics.EmcClockMhz, sample.HasEMC, sample.EMCClockMHz)
+	if sample.HasRAM && sample.RAMTotalMB > 0 {
+		metrics.MemoryPercent = float32(sample.RAMUsedMB / sample.RAMTotalMB * 100)
+	}
+}
+
+func setF32(dst **float32, ok bool, v float64) {
+	if !ok {
+		return
+	}
+	x := float32(v)
+	*dst = &x
 }
 
 func publishMetrics(nc *nats.Conn, metrics *pb.ResourceMetrics) {
@@ -102,14 +156,7 @@ func publishMetrics(nc *nats.Conn, metrics *pb.ResourceMetrics) {
 		return
 	}
 
-	// Publish to the edge nats broker. Wait, the plan says it publishes to Edge NATS,
-	// but the Central Engine needs these metrics to decide offloading, 
-	// or maybe edge_actor forwards them?
-	// The Orchestrator subscribes to "c2.engine.metrics". 
-	// In the real world, maybe edge_ingest forwards it. 
-	// For simplicity, if we have dual brokers, we might publish to edge broker, 
-	// and edge_ingest bridges it to central broker.
-	// Let's publish to "edge.metrics.resource" locally.
+	// edge_ingest stores the sample and bridges this payload to c2.engine.metrics.
 	topic := fmt.Sprintf("edge.metrics.resource.%s", *nodeID)
 	if err := nc.Publish(topic, data); err != nil {
 		slog.Error("Failed to publish metrics", "err", err)

@@ -92,6 +92,29 @@ func (s *EdgeIngestServer) handleSaveTelemetry(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	resourceName := fmt.Sprintf("resource_telemetry_%s.csv", req.UserID)
+	resourcePath := filepath.Join(dirpath, resourceName)
+	resourceFile, err := os.Create(resourcePath)
+	if err != nil {
+		slog.Error("Failed to create resource CSV", "err", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	defer resourceFile.Close()
+	resourceWriter := csv.NewWriter(resourceFile)
+	if err := s.store.DumpResourceCSVForRun(r.Context(), req.UserID, resourceWriter.Write); err != nil {
+		slog.Error("Failed to dump resource samples", "err", err, "runId", req.UserID)
+		http.Error(w, "Failed to dump resource samples", http.StatusInternalServerError)
+		return
+	}
+	resourceWriter.Flush()
+	if err := resourceWriter.Error(); err != nil {
+		slog.Error("Failed to flush resource CSV", "err", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	slog.Info("Saved resource telemetry", "filename", resourceName, "userID", req.UserID)
+
 	processedPath := filepath.Join(dirpath, fmt.Sprintf("%s_processed.csv", req.UserID))
 	if err := metrics.ProcessEdgeCSV(outPath, processedPath); err != nil {
 		slog.Error("Failed to process edge telemetry", "err", err, "runId", req.UserID)

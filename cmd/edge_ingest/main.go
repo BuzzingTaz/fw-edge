@@ -85,6 +85,13 @@ func main() {
 	eventChan := make(chan *pb.MeasureEvent, MaxBatchSize*2)
 
 	// Subscribe to telemetry on Edge NATS
+	if _, err := edgeNC.Subscribe("edge.metrics.resource.>", func(msg *nats.Msg) {
+		server.ingestResource(ctx, msg)
+	}); err != nil {
+		slog.Error("Failed to subscribe to resource metrics", "err", err)
+		os.Exit(1)
+	}
+
 	if _, err := edgeNC.Subscribe("events.measure", func(msg *nats.Msg) {
 		var measurement pb.MeasureEvent
 		if err := proto.Unmarshal(msg.Data, &measurement); err != nil {
@@ -134,6 +141,50 @@ func main() {
 			slog.Info("Shutting down Edge Ingest, flushing remaining events...")
 			server.flushPending(ctx)
 			return
+		}
+	}
+}
+
+var resourceNodes sync.Map
+
+func (s *EdgeIngestServer) ingestResource(ctx context.Context, msg *nats.Msg) {
+	var metrics pb.ResourceMetrics
+	if err := proto.Unmarshal(msg.Data, &metrics); err != nil {
+		slog.Error("Error unmarshaling resource metrics", "err", err)
+		return
+	}
+
+	measuredAt := time.Now()
+	if metrics.SampleUnixMs > 0 {
+		measuredAt = time.UnixMilli(metrics.SampleUnixMs)
+	}
+	sample := storage.ResourceSample{
+		MeasTime:        measuredAt,
+		NodeID:          metrics.NodeId,
+		CPUPercent:      metrics.CpuPercent,
+		MemoryPercent:   metrics.MemoryPercent,
+		GPUPercent:      metrics.GpuPercent,
+		RAMUsedMB:       metrics.RamUsedMb,
+		RAMTotalMB:      metrics.RamTotalMb,
+		TemperatureC:    metrics.TemperatureC,
+		GPUTemperatureC: metrics.GpuTemperatureC,
+		PowerMW:         metrics.PowerMw,
+		CPUClockMHz:     metrics.CpuClockMhz,
+		GPUClockMHz:     metrics.GpuClockMhz,
+		EMCClockMHz:     metrics.EmcClockMhz,
+		JetsonStatsOK:   metrics.JetsonStatsOk,
+		StatsSource:     metrics.StatsSource,
+	}
+	if err := s.store.InsertResourceSample(ctx, sample); err != nil {
+		slog.Error("Failed to store resource sample", "err", err, "node_id", metrics.NodeId)
+	}
+	if _, loaded := resourceNodes.LoadOrStore(metrics.NodeId, struct{}{}); !loaded {
+		slog.Info("Ingesting resource metrics", "node_id", metrics.NodeId, "source", metrics.StatsSource, "jetson", metrics.JetsonStatsOk)
+	}
+
+	if s.centralNC != nil && s.centralNC.IsConnected() {
+		if err := s.centralNC.Publish("c2.engine.metrics", msg.Data); err != nil {
+			slog.Error("Failed to forward resource metrics to the engine", "err", err, "node_id", metrics.NodeId)
 		}
 	}
 }

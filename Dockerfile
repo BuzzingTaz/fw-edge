@@ -42,7 +42,8 @@ RUN CGO_ENABLED=1 GOOS=linux go build -o /bin/service ./cmd/${SERVICE_NAME}
 
 # --- Run Stage ---
 FROM alpine:latest
-RUN apk --no-cache add ca-certificates docker-cli docker-cli-compose
+# util-linux provides nsenter so the resource monitor can run the host tegrastats binary.
+RUN apk --no-cache add ca-certificates docker-cli docker-cli-compose util-linux
 
 WORKDIR /root/
 
