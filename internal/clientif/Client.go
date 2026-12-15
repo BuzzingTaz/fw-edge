@@ -1,20 +1,34 @@
 package clientif
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // Client represents a connected user
 type Client struct {
-	UserID         string
-	ClientConn     *websocket.Conn
-	SchedulerConn  *websocket.Conn
-	PeerConnection *webrtc.PeerConnection
-	Mutex          sync.Mutex
+	UserID                   string
+	Protocol                 string
+	ClientConn               *websocket.Conn
+	SchedulerGRPCConn        *grpc.ClientConn
+	SchedulerStream          grpc.BidiStreamingClient[pb.EncodedFrame, pb.InferenceResult]
+	PeerConnection           *webrtc.PeerConnection
+	DataChannel              *webrtc.DataChannel
+	SchedulerListenerHandler func(ProcessedDataMessage)
+	Mutex                    sync.Mutex
 }
 
 // TODO: Move these to a separate signaling.go file
@@ -31,6 +45,7 @@ type ClientWsMessage struct {
 // temporary
 // TODO: ew, change this to grpc protobuf (that's the whole point of grpc, right?)
 type ProcessedDataMessage struct {
+	TaskId           string `json:"task_id"`
 	Timestamp        uint64 `json:"timestamp"`
 	ProcessingStatus int    `json:"processing_status"`
 	Detections       []struct {
@@ -49,8 +64,12 @@ func (client *Client) WriteSignalJSON(v ClientWsMessage) error {
 	return client.ClientConn.WriteJSON(v)
 }
 
-func (client *Client) InitiatePC() error {
+func (client *Client) InitializePC() error {
 	var err error
+	if client.Protocol != "webrtc" {
+		slog.Error("InitiatePC called with unsupported protocol", "protocol", client.Protocol)
+		return errors.New("Unsupported protocol: " + client.Protocol)
+	}
 
 	config := webrtc.Configuration{
 		ICEServers: []webrtc.ICEServer{
@@ -62,47 +81,6 @@ func (client *Client) InitiatePC() error {
 	if err != nil {
 		return err
 	}
-	if _, err = client.PeerConnection.AddTransceiverFromKind(
-		webrtc.RTPCodecTypeVideo,
-		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly},
-	); err != nil {
-		return err
-	}
-
-	// Add Data channel
-	dataChannel, err := client.PeerConnection.CreateDataChannel("data", nil)
-	if err != nil {
-		return err
-	}
-
-	dataChannel.OnOpen(func() {
-		slog.Info("Data channel opened", "userID", client.UserID)
-	})
-	dataChannel.OnMessage(func(msg webrtc.DataChannelMessage) {
-		slog.Info("Data channel message received", "userID", client.UserID, "message", string(msg.Data))
-	})
-
-	client.PeerConnection.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		slog.Info("Track received", "kind", track.Kind().String(), "id", track.ID())
-
-		// Actual processing and streaming happens on a separate goroutine
-		go func() {
-			for {
-				rtpPacket, _, readErr := track.ReadRTP()
-				if readErr != nil {
-					slog.Error("Failed to read RTP packet", "error", readErr)
-				}
-
-				// slog.Info("Read RTP packet:", rtpPacket)
-				client.SchedulerConn.WriteJSON(rtpPacket)
-
-				// Print size of received packet
-				slog.Info("Received RTP packet", "size", rtpPacket.MarshalSize())
-
-				// slog.Info("RtpPacket Payload:", "payload", rtpPacket.Payload)
-			}
-		}()
-	})
 
 	client.PeerConnection.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
@@ -126,6 +104,10 @@ func (client *Client) InitiatePC() error {
 		slog.Info("PeerConnection State Change", "state", s.String())
 	})
 
+	return nil
+}
+
+func (client *Client) EstablishConnection() error {
 	offer, err := client.PeerConnection.CreateOffer(nil)
 	if err != nil {
 		return err
@@ -142,27 +124,26 @@ func (client *Client) InitiatePC() error {
 		},
 	}
 	return client.WriteSignalJSON(offerMsg)
-
 }
 
-func (client *Client) SetupWebRTCSignalHandler() {
+func (client *Client) ListenWebRTCSignalHandler() {
 	var message ClientWsMessage
 	for {
 		err := client.ClientConn.ReadJSON(&message)
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				slog.Error("WS closed unexpectedly: ", err)
+				slog.Error("WS closed unexpectedly", "err", err)
 			}
 			break
 		}
 
 		if message.Signal != nil {
-			slog.Info("Received WebRTC signal", "type", message.Signal.Type)
+			slog.Info("Received WebRTC signal", "type", message.Signal.Type, "userID", client.UserID)
 			messageSignal := message.Signal
 
 			switch messageSignal.Type {
 			case "answer":
-				slog.Info("Received answer from client", "userID", client.UserID)
+				slog.Debug("Received answer from client", "userID", client.UserID)
 				answer := webrtc.SessionDescription{
 					Type: webrtc.SDPTypeAnswer,
 					SDP:  messageSignal.SDP,
@@ -170,15 +151,15 @@ func (client *Client) SetupWebRTCSignalHandler() {
 				if err = client.PeerConnection.SetRemoteDescription(answer); err != nil {
 					slog.Error("SetRemoteDescription failed", "error", err)
 				} else {
-					slog.Info("Set remote description with answer", "userID", client.UserID)
+					slog.Debug("Set remote description with answer", "userID", client.UserID)
 				}
 			case "candidate":
-				slog.Info("Received ICE candidate from client", "userID", client.UserID)
+				slog.Debug("Received ICE candidate from client", "userID", client.UserID)
 				if messageSignal.ICE != nil {
 					if err = client.PeerConnection.AddICECandidate(*messageSignal.ICE); err != nil {
 						slog.Error("AddICECandidate failed", "error", err)
 					} else {
-						slog.Info("Added ICE candidate", "userID", client.UserID)
+						slog.Debug("Added ICE candidate", "userID", client.UserID)
 					}
 				} else {
 					slog.Error("Received nil ICE candidate", "userID", client.UserID)
@@ -192,13 +173,90 @@ func (client *Client) SetupWebRTCSignalHandler() {
 }
 
 func (client *Client) ConnectScheduler() error {
-	schedulerConn, _, err := websocket.DefaultDialer.Dial("ws://localhost:9998/ws/"+client.UserID, nil)
+	schedulerConn, err := grpc.NewClient("localhost:5000", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
+
+	schedulerClient := pb.NewVideoStreamServiceClient(schedulerConn)
+	stream, err := schedulerClient.StreamVideo(context.Background())
+	if err != nil {
+		schedulerConn.Close()
+		return err
+	}
+
 	client.Mutex.Lock()
-	client.SchedulerConn = schedulerConn
+	client.SchedulerGRPCConn = schedulerConn
+	client.SchedulerStream = stream
 	client.Mutex.Unlock()
-	slog.Info("Connected to scheduler WebSocket", "userID", client.UserID)
+	slog.Info("Connected to scheduler gRPC", "userID", client.UserID)
 	return nil
+}
+
+// SendDataToClient sends a generic message to the client via the WebRTC data channel
+func SendDataToClient[T any](client *Client, message T) error {
+	if client.Protocol != "webrtc" {
+		return errors.New("Unsupported protocol: " + client.Protocol)
+	}
+	if client.PeerConnection == nil {
+		return errors.New("PeerConnection not established")
+	}
+	if client.DataChannel == nil {
+		return errors.New("DataChannel not established")
+	}
+	if client.DataChannel.ReadyState() != webrtc.DataChannelStateOpen {
+		return errors.New("DataChannel not open")
+	}
+
+	jsonData, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+
+	return client.DataChannel.SendText(string(jsonData))
+}
+
+func (client *Client) ListenScheduler() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	for {
+		result, err := client.SchedulerStream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) || ctx.Err() != nil {
+				return
+			}
+			slog.Error("Failed to read from scheduler, disconnecting", "error", err)
+			return
+		}
+
+		message := ProcessedDataMessage{
+			TaskId:           result.GetTaskId(),
+			ProcessingStatus: int(result.GetProcessingStatus()),
+		}
+		for _, detection := range result.GetDetections() {
+			message.Detections = append(message.Detections, struct {
+				X          int     `json:"x"`
+				Y          int     `json:"y"`
+				Dx         int     `json:"dx"`
+				Dy         int     `json:"dy"`
+				Label      string  `json:"label"`
+				Confidence float64 `json:"confidence"`
+			}{
+				X:          int(detection.GetX()),
+				Y:          int(detection.GetY()),
+				Dx:         int(detection.GetDx()),
+				Dy:         int(detection.GetDy()),
+				Label:      detection.GetLabel(),
+				Confidence: float64(detection.GetConfidence()),
+			})
+		}
+
+		handler := client.SchedulerListenerHandler
+		if handler == nil {
+			slog.Warn("No scheduler listener handler set, skipping message", "userID", client.UserID)
+			continue
+		}
+		handler(message)
+	}
 }

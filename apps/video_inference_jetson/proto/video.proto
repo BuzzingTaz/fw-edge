@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto";
+
+package fwproto;
+
+service ComputeStream {
+  rpc OffloadImage(DecodedFrame) returns (InferenceResult);
+  rpc StreamVideo(stream RTPPacket) returns (stream InferenceResult);
+  rpc StreamEncodedFrames(stream EncodedFrame) returns (stream InferenceResult);
+  rpc StreamDecodedVideo(stream DecodedFrame) returns (stream InferenceResult);
+}
+
+message DecodedFrame {
+  uint64 timestamp = 1;
+  bytes frame_data = 2;
+}
+
+message InferenceResult {
+  string task_id = 1;
+  uint64 processing_status = 2;
+  repeated BoundingBox detections = 3;
+}
+
+message BoundingBox {
+  uint64 x = 1;
+  uint64 y = 2;
+  uint64 dx = 3;
+  uint64 dy = 4;
+  string label = 5;
+  float confidence = 6;
+}
+
+message RTPPacket {
+  bytes data = 1;
+  string track_id = 2;
+  uint32 ssrc = 3;
+}
+
+service VideoStreamService {
+  rpc StreamVideo(stream EncodedFrame) returns (stream InferenceResult);
+}
+
+message EncodedFrame {
+  bytes data = 1;
+  string task_id = 2;
+  string mime_type = 3;
+}
+
+message MediaSample {
+  bytes data = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  int64 duration_ns = 3;
+  uint32 packet_timestamp = 4;
+  uint32 prev_dropped_packets = 5;
+  bytes metadata = 6;
+}
+
+message StreamSummary {
+  int32 packets_received = 1;
+  string message = 2;
+}

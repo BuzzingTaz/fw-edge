@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+option go_package = "github.com/BuzzingTaz/fw-edge-apps/proto";
+
+package fwproto;
+
+// Command sent from Central Engine to Edge Actor
+message NodeCommand {
+    enum Type {
+        START_APP = 0;
+        STOP_APP = 1;
+    }
+    Type type = 1;
+    string app_id = 2; // e.g., "yolo-bench-1"
+
+    // Optional payload (could be useful later for passing env vars, etc.)
+    map<string, string> config = 3;
+
+    // Optional list of specific components to start (e.g., ["logic", "compute"])
+    repeated string components = 4;
+}
+
+// Registration sent from App components to the Engine
+message AppRegistrationRequest {
+    string app_id = 1;
+    string component_id = 2; // e.g., "compute-1"
+    string node_id = 3;
+}
+
+message AppRegistrationResponse {
+    bool success = 1;
+}
+
+// Registration message sent from Edge Actor to Central Engine
+message RegisterNodeRequest {
+    string node_id = 1;
+    string hostname = 2;
+    // We can add capabilities here later
+}
+
+// Acknowledgment from Central Engine
+message RegisterNodeResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// Status update from Edge Actor to Central Engine
+message NodeStatus {
+    string node_id = 1;
+    repeated string active_apps = 2;
+}
+
+// Resource metrics published by Edge Resource Monitor.
+// Jetson fields are taken from tegrastats when the host binary can be run,
+// otherwise from the sysfs nodes tegrastats itself reads.
+// An unset optional field was not present in that sample. Zero is a real reading.
+message ResourceMetrics {
+    string node_id = 1;
+    float cpu_percent = 2;
+    float memory_percent = 3;
+    optional float gpu_percent = 4; // GR3D_FREQ, percent busy
+
+    optional float ram_used_mb = 5; // unified memory, the RAM line in tegrastats
+    optional float ram_total_mb = 6;
+    optional float temperature_c = 7; // tj, else the thermal zone, else the hotter of CPU and GPU
+    optional float gpu_temperature_c = 8;
+    optional float power_mw = 9; // board input rail, instantaneous (VDD_IN or POM_5V_IN)
+    optional float cpu_clock_mhz = 10;
+    optional float gpu_clock_mhz = 11;
+    optional float emc_clock_mhz = 12;
+    bool jetson_stats_ok = 13;
+    string stats_source = 14; // "tegrastats" or "sysfs"
+    int64 sample_unix_ms = 15; // monitor clock when the sample was taken
+}

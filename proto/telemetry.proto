@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/BuzzingTaz/fw-edge-apps/proto";
+
+package fwproto;
+
+// Framework ingest event. Apps emit this. edge_ingest stores it.
+message MeasureEvent {
+  google.protobuf.Timestamp meas_time = 1;
+  string user_id = 2;
+  string task_id = 3;
+  string service_name = 4;
+  string event_type = 5;
+  map<string, string> payload = 6;
+}

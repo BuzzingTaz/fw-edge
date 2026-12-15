@@ -1,8 +1,9 @@
 package clientif
 
 import (
-	"sync"
+	"errors"
 	"log/slog"
+	"sync"
 )
 
 type ClientsManager struct {
@@ -16,44 +17,53 @@ func NewClientsManager() *ClientsManager {
 	}
 }
 
-func (cm *ClientsManager) CreateClient(userID string) *Client {
+func (cm *ClientsManager) CreateClient(userID string, protocol string) (*Client, error) {
 	cm.ClientsMu.Lock()
 	defer cm.ClientsMu.Unlock()
+
+	if !IsValidProtocol(protocol) {
+		return nil, errors.New("invalid protocol")
+	}
+
+	if _, exists := cm.Clients[userID]; exists {
+		slog.Warn("Client already exists, overwriting", "userID", userID)
+		// return nil, errors.New("Client already exists")
+	}
 
 	client := &Client{
 		UserID: userID,
+		Protocol: protocol,
 	}
 	cm.Clients[userID] = client
 	slog.Info("Client created", "userID", userID)
-	return client
+	return client, nil
 }
 
-func (cm *ClientsManager) AddClient(client *Client) {
-	cm.ClientsMu.Lock()
-	defer cm.ClientsMu.Unlock()
-
-	// TODO: Check for existing client
-	cm.Clients[client.UserID] = client
-	slog.Info("Client added", "userID", client.UserID)
-}
 
 func (cm *ClientsManager) RemoveClient(userID string) {
 	cm.ClientsMu.Lock()
 	defer cm.ClientsMu.Unlock()
 
 	// TODO: Better cleanup (close connections, etc.)
-	err := cm.Clients[userID].ClientConn.Close()
+	client := cm.Clients[userID]
+
+	err := client.ClientConn.Close()
 	if err != nil {
 		slog.Error("Failed to close WebSocket", "error", err)
 	}
-	err = cm.Clients[userID].PeerConnection.Close()
+	err = client.PeerConnection.Close()
 	if err != nil {
 		slog.Error("Failed to close PeerConnection", "error", err)
 	}
 
-	err = cm.Clients[userID].SchedulerConn.Close()
-	if err != nil {
-		slog.Error("Failed to close Scheduler WebSocket", "error", err)
+	if client.SchedulerStream != nil {
+		client.SchedulerStream.CloseSend()
+	}
+	if client.SchedulerGRPCConn != nil {
+		err = client.SchedulerGRPCConn.Close()
+		if err != nil {
+			slog.Error("Failed to close scheduler gRPC connection", "error", err)
+		}
 	}
 
 	delete(cm.Clients, userID)
@@ -63,7 +73,6 @@ func (cm *ClientsManager) RemoveClient(userID string) {
 func (cm *ClientsManager) CloseAll() {
 	for userID := range cm.Clients {
 		cm.RemoveClient(userID)
-		slog.Info("Closed client connection", "userID", userID)
 	}
 }
 
