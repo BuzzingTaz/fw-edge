@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
-	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/pion/webrtc/v4/pkg/media"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"

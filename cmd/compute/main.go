@@ -9,8 +9,8 @@ import (
 	"net"
 	"strings"
 
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/utils"
-	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 )

@@ -4,7 +4,7 @@ import threading
 import time
 from google.protobuf.timestamp_pb2 import Timestamp
 
-import proto.fw_pb2 as fw_pb2
+import proto.telemetry_pb2 as fw_pb2
 try:
     import nats
 except ImportError:

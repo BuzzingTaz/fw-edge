@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtp"
 	"google.golang.org/grpc"

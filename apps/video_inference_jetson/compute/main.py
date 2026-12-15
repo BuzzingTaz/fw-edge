@@ -7,8 +7,8 @@ from concurrent import futures
 import av
 from ultralytics import YOLO
 
-import proto.fw_pb2 as fw_pb2
-import proto.fw_pb2_grpc as fw_pb2_grpc
+import apps.video_inference_jetson.proto.video_pb2 as fw_pb2
+import apps.video_inference_jetson.proto.video_pb2_grpc as fw_pb2_grpc
 import proto.engine_pb2 as engine_pb2
 import os
 import asyncio

@@ -9,7 +9,7 @@ from ultralytics import YOLO
 import paho.mqtt.client as mqtt
 import nats
 
-import proto.fw_pb2 as fw_pb2
+import apps.video_inference_jetson.proto.video_pb2 as fw_pb2
 import proto.engine_pb2 as engine_pb2
 from telemetry_client import telemetry
 

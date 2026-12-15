@@ -2,22 +2,14 @@ syntax = "proto3";
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/BuzzingTaz/fw-edge-apps/proto";
+option go_package = "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto";
 
 package fwproto;
 
 service ComputeStream {
-
-  // Basic implementation for one frame at a time
-  // Recommended to use streams for larger images
   rpc OffloadImage(DecodedFrame) returns (InferenceResult);
-
-  // The client streams RTP packets to the server, receives a stream of corresponding inference results
   rpc StreamVideo(stream RTPPacket) returns (stream InferenceResult);
-
   rpc StreamEncodedFrames(stream EncodedFrame) returns (stream InferenceResult);
-
-  // Alternate path to stream decoded video directly
   rpc StreamDecodedVideo(stream DecodedFrame) returns (stream InferenceResult);
 }
 
@@ -42,10 +34,7 @@ message BoundingBox {
 }
 
 message RTPPacket {
-  // The raw, serialized bytes of the RTP packet
   bytes data = 1;
-
-  // Optional metadata for easy routing/logging on the server side
   string track_id = 2;
   uint32 ssrc = 3;
 }
@@ -55,10 +44,7 @@ service VideoStreamService {
 }
 
 message EncodedFrame {
-  // Serialized MediaSample
   bytes data = 1;
-
-  // Optional metadata for easy routing/logging on the server side
   string task_id = 2;
   string mime_type = 3;
 }
@@ -76,13 +62,3 @@ message StreamSummary {
   int32 packets_received = 1;
   string message = 2;
 }
-
-message MeasureEvent {
-  google.protobuf.Timestamp meas_time = 1;
-  string user_id = 2;
-  string task_id = 3;
-  string service_name = 4;
-  string event_type = 5;
-  map <string, string> payload = 6;
-}
-

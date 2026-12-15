@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	vpb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/eventsingest"
 	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -25,10 +26,10 @@ var mqttBroker = flag.String("mqtt-broker", "tcp://127.0.0.1:1883", "MQTT broker
 var mqttClient mqtt.Client
 
 type VideoStreamerServiceServer struct {
-	pb.UnimplementedVideoStreamServiceServer
+	vpb.UnimplementedVideoStreamServiceServer
 }
 
-func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer[pb.EncodedFrame, pb.InferenceResult]) error {
+func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer[vpb.EncodedFrame, vpb.InferenceResult]) error {
 	slog.Info("StreamVideo called")
 
 	streamID := uuid.New().String()
@@ -36,7 +37,7 @@ func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer
 	frameTopic := fmt.Sprintf("compute/frames/%s", streamID)
 
 	token := mqttClient.Subscribe(resultTopic, 1, func(client mqtt.Client, msg mqtt.Message) {
-		var inferenceResult pb.InferenceResult
+		var inferenceResult vpb.InferenceResult
 		if err := proto.Unmarshal(msg.Payload(), &inferenceResult); err != nil {
 			slog.Error("Failed to unmarshal InferenceResult", "err", err)
 			return
@@ -100,7 +101,7 @@ func startClientifGRPCServer() {
 	}
 
 	s := grpc.NewServer()
-	pb.RegisterVideoStreamServiceServer(s, &VideoStreamerServiceServer{})
+	vpb.RegisterVideoStreamServiceServer(s, &VideoStreamerServiceServer{})
 
 	log.Println("Scheduler gRPC server listening on :5000")
 	if err := s.Serve(lis); err != nil {

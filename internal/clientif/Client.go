@@ -11,7 +11,7 @@ import (
 	"sync"
 	"syscall"
 
-	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
 	"google.golang.org/grpc"

@@ -8,7 +8,7 @@ import traceback
 import av
 from ultralytics import YOLO
 
-import proto.fw_pb2 as fw_pb2
+import apps.video_inference_jetson.proto.video_pb2 as fw_pb2
 
 SOCKET_PATH = "/tmp/edge_compute_inference.sock"
 MODEL_PATH = "yolo26n.engine"

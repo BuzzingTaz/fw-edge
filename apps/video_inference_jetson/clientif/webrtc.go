@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
+	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/clientif"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/eventsingest"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/utils"
-	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtcp"

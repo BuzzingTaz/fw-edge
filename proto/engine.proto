@@ -50,10 +50,25 @@ message NodeStatus {
     repeated string active_apps = 2;
 }
 
-// Resource metrics published by Edge Resource Monitor
+// Resource metrics published by Edge Resource Monitor.
+// Jetson fields are taken from tegrastats when the host binary can be run,
+// otherwise from the sysfs nodes tegrastats itself reads.
+// An unset optional field was not present in that sample. Zero is a real reading.
 message ResourceMetrics {
     string node_id = 1;
     float cpu_percent = 2;
     float memory_percent = 3;
-    float gpu_percent = 4; // if applicable
+    optional float gpu_percent = 4; // GR3D_FREQ, percent busy
+
+    optional float ram_used_mb = 5; // unified memory, the RAM line in tegrastats
+    optional float ram_total_mb = 6;
+    optional float temperature_c = 7; // tj, else the thermal zone, else the hotter of CPU and GPU
+    optional float gpu_temperature_c = 8;
+    optional float power_mw = 9; // board input rail, instantaneous (VDD_IN or POM_5V_IN)
+    optional float cpu_clock_mhz = 10;
+    optional float gpu_clock_mhz = 11;
+    optional float emc_clock_mhz = 12;
+    bool jetson_stats_ok = 13;
+    string stats_source = 14; // "tegrastats" or "sysfs"
+    int64 sample_unix_ms = 15; // monitor clock when the sample was taken
 }

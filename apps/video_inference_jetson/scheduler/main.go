@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	vpb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_jetson/proto"
 	"github.com/BuzzingTaz/fw-edge-apps/internal/eventsingest"
 	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	"github.com/nats-io/nats.go"
@@ -21,14 +22,14 @@ import (
 )
 
 var computeAddr = flag.String("compute-addr", "localhost:9997", "the address to connect to")
-var computeStreamClient pb.ComputeStreamClient
+var computeStreamClient vpb.ComputeStreamClient
 
 type VideoStreamerServiceServer struct {
-	pb.UnimplementedVideoStreamServiceServer
+	vpb.UnimplementedVideoStreamServiceServer
 }
 
 // StreamVideo handles bidirectional streaming of video frames and inference results between the client and the scheduler engine.
-func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer[pb.EncodedFrame, pb.InferenceResult]) error {
+func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer[vpb.EncodedFrame, vpb.InferenceResult]) error {
 	slog.Info("StreamVideo called")
 
 	ctx, cancel := context.WithTimeout(stream.Context(), 300*time.Second)
@@ -40,7 +41,7 @@ func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer
 		return err
 	}
 
-	frameChan := make(chan *pb.EncodedFrame, 64)
+	frameChan := make(chan *vpb.EncodedFrame, 64)
 
 	// Worker 1: Read inference results from compute engine and send back to client
 	go ReadInferenceData(stream, computeVideoStreamer)
@@ -90,8 +91,8 @@ func (s *VideoStreamerServiceServer) StreamVideo(stream grpc.BidiStreamingServer
 }
 
 func ReadInferenceData(
-	clientStream grpc.BidiStreamingServer[pb.EncodedFrame, pb.InferenceResult],
-	computeStream grpc.BidiStreamingClient[pb.EncodedFrame, pb.InferenceResult],
+	clientStream grpc.BidiStreamingServer[vpb.EncodedFrame, vpb.InferenceResult],
+	computeStream grpc.BidiStreamingClient[vpb.EncodedFrame, vpb.InferenceResult],
 ) {
 	for {
 		inferenceData, err := computeStream.Recv()
@@ -130,7 +131,7 @@ func startClientifGRPCServer() {
 	}
 
 	s := grpc.NewServer()
-	pb.RegisterVideoStreamServiceServer(s, &VideoStreamerServiceServer{})
+	vpb.RegisterVideoStreamServiceServer(s, &VideoStreamerServiceServer{})
 
 	log.Println("Scheduler gRPC server listening on :5000")
 	if err := s.Serve(lis); err != nil {
@@ -196,7 +197,7 @@ func main() {
 	}
 	defer computeUnitConn.Close()
 
-	computeStreamClient = pb.NewComputeStreamClient(computeUnitConn)
+	computeStreamClient = vpb.NewComputeStreamClient(computeUnitConn)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

@@ -21,12 +21,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY proto/ ./proto/
+COPY apps/video_inference_jetson/proto/ ./apps/video_inference_jetson/proto/
 
 # Generate the Go and gRPC code.
 RUN protoc \
     --go_out=. --go_opt=paths=source_relative \
     --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-    ./proto/fw.proto ./proto/engine.proto
+    ./proto/engine.proto ./proto/telemetry.proto \
+    ./apps/video_inference_jetson/proto/video.proto
 
 # Copy the shared internal packages and the cmd directory
 COPY internal/ ./internal/
