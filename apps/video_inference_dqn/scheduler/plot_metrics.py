@@ -90,16 +90,40 @@ def create_dashboard(df, output_path):
     ax = axes[2, 0]
     policy_cols = ['policy0_frames', 'policy1_frames', 'policy2_frames', 'policy3_frames']
     policy_cols = [c for c in policy_cols if c in df.columns and not df[c].isna().all()]
-    if policy_cols:
+    title = 'Policy Selection Distribution'
+    if policy_cols and df[policy_cols].iloc[-1].sum() > 0:
         policies = df[policy_cols].iloc[-1]
         labels = []
         for p in policies.index:
             m = re.search(r'\d', str(p))
             num = int(m.group()) if m else 0
             labels.append('Policy %d' % num)
+        # Two-level RL runs: name the sub-policies the agent chose between
+        try:
+            import json as _json
+            _m = _json.load(open('model.json')) if os.path.exists('model.json') else {}
+            if _m.get('type') == 'meta':
+                pretty = {'least_loaded': 'LeastLd', 'sed': 'SED', 'sed_shed': 'SED+skip',
+                          'energy_first': 'Energy'}
+                labels = ['P%d %s' % (i, pretty.get(n, n)) for i, n in enumerate(_m['sub_policies'])][:len(labels)]
+                title = 'Two-level RL: policy chosen (frames)'
+        except Exception:
+            pass
         colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
         ax.bar(labels, policies.values, color=colors[:len(labels)], edgecolor='lightgray', width=0.8)
-    ax.set_title('Policy Selection Distribution', fontsize=11)
+    else:
+        # Per-frame policies (SED / RL, -policy 6-8) pick a node per frame, not a sub-policy:
+        # show where the frames went instead, plus frames skipped/dropped at the scheduler.
+        node_cols = [c for c in ['node1_frames', 'node2_frames', 'node3_frames'] if c in df.columns]
+        vals = [float(df[c].iloc[-1]) for c in node_cols]
+        labels = [c.replace('_frames', '') for c in node_cols]
+        if 'dropped_frames' in df.columns:
+            vals.append(float(df['dropped_frames'].iloc[-1]))
+            labels.append('skipped/\ndropped')
+        colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#7f7f7f']
+        ax.bar(labels, vals, color=colors[:len(vals)], edgecolor='lightgray', width=0.8)
+        title = 'Per-frame decisions: frames per node'
+    ax.set_title(title, fontsize=11)
     ax.tick_params(axis='x', labelsize=9)
     ax.grid(True)
 

@@ -16,6 +16,7 @@ import argparse
 TCP_PORT = 5000
 GRPC_SERVER_ADDR = '127.0.0.1:5005'
 MODEL_PATH = "yolo26n.engine"
+QUEUE_SIZE = 64   # blocking queue; overridden by --queue-size
 
 
 def read_frame_from_tcp(sock):
@@ -68,26 +69,23 @@ def tcp_reader_worker(sock, q, stop_event):
                 print("TCP connection closed by peer (EOF). Terminating reader worker.")
                 break
             
+            # Stamp arrival BEFORE decode, so S4 = transport only and
+            # S5 = JPEG decode + queue wait (previously decode was hidden in S4
+            # and S5 was pure queue wait, despite being labelled "decode").
+            python_recv_ms = int(time.time() * 1000)
+
             # Pipelined CPU decoding in background thread (runs concurrently with GPU CUDA inference)
             nparr = np.frombuffer(frame_bytes, np.uint8)
             frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if frame is None:
                 continue
 
-            python_recv_ms = int(time.time() * 1000)
-
-            # Put the pre-decoded frame into queue
-            try:
-                q.put_nowait((frame, frame_id, python_recv_ms))
-            except queue.Full:
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    q.put_nowait((frame, frame_id, python_recv_ms))
-                except queue.Full:
-                    pass
+            # Blocking put: frames are never silently discarded here. A silent
+            # drop left the frame counted as "in flight" at the scheduler for
+            # 30 s, which made that node look busy and starved it of work.
+            # Back-pressure now propagates to the scheduler, which drops
+            # explicitly (and counts it) via -max-inflight.
+            q.put((frame, frame_id, python_recv_ms))
         except Exception as e:
             print(f"TCP reader worker thread error: {e}")
             break
@@ -105,9 +103,10 @@ def generate_inference_stream(sock, model):
     runs YOLO TensorRT inference, and yields YoloInferenceResult messages.
     """
     frame_count = 0
+    speed_acc = {"preprocess": 0.0, "inference": 0.0, "postprocess": 0.0}
     
     # Connection-specific queue and stop event to prevent any crosstalk or state leaks
-    q = queue.Queue(maxsize=5)
+    q = queue.Queue(maxsize=QUEUE_SIZE)
     stop_event = threading.Event()
 
     # Start the TCP reader background thread
@@ -139,6 +138,17 @@ def generate_inference_stream(sock, model):
             results = list(model(frame, stream=True, conf=0.25, verbose=False))
             yolo_end_ms = int(time.time() * 1000)
             inference_latency_ms = float(yolo_end_ms - yolo_start_ms)
+
+            # Ultralytics per-frame breakdown of S6 (ms): preprocess / TensorRT / NMS
+            try:
+                for k in speed_acc:
+                    speed_acc[k] += float(results[0].speed.get(k, 0.0))
+            except Exception:
+                pass
+            if frame_count % 200 == 0:
+                print("[S6 breakdown, mean of last 200] preprocess=%.2fms trt_inference=%.2fms postprocess=%.2fms queue_len=%d" % (
+                    speed_acc["preprocess"] / 200, speed_acc["inference"] / 200, speed_acc["postprocess"] / 200, q.qsize()), flush=True)
+                speed_acc = {k: 0.0 for k in speed_acc}
 
             # Stage 7: Build gRPC result
             python_grpc_send_ms = int(time.time() * 1000)
@@ -253,6 +263,8 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=str, default="yolo26n.engine")
     parser.add_argument("--tcp-port", type=int, default=5000)
     parser.add_argument("--tracker-port", type=int, default=5005)
+    parser.add_argument("--queue-size", type=int, default=64, help="Decoded-frame queue (blocking, no silent drops)")
     args = parser.parse_args()
+    QUEUE_SIZE = args.queue_size
 
     run(model_path=args.model, tcp_port=args.tcp_port, tracker_addr=f"127.0.0.1:{args.tracker_port}")

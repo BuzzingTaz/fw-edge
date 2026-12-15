@@ -13,6 +13,9 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,9 +37,31 @@ type Config struct {
 }
 
 var (
-	configPath = flag.String("config", "benchmark_config.json", "Path to benchmark config file")
-	duration   = flag.Int("duration", 60, "Benchmark duration in seconds")
-	fps        = flag.Float64("fps", 30.0, "Target FPS per stream (e.g. 4.0 for 80 FPS total across 20 streams)")
+	configPath  = flag.String("config", "benchmark_config.json", "Path to benchmark config file")
+	duration    = flag.Int("duration", 60, "Benchmark duration in seconds")
+	fps         = flag.Float64("fps", 30.0, "Target FPS per stream (e.g. 4.0 for 80 FPS total across 20 streams)")
+	numStreams  = flag.Int("streams", 0, "Number of concurrent streams (0 = all streams in config; >len(config) clones entries)")
+	warmup      = flag.Int("warmup", 10, "Seconds at start excluded from percentile statistics")
+	perFrameCSV = flag.String("out", "", "Optional per-frame CSV path (stream_id,send_ms,recv_ms,e2e_ms,in_window)")
+	summaryPath = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
+	jitterStart = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
+	jpegDir     = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
+)
+
+// Per-frame latency samples (only frames sent after warmup)
+type sample struct {
+	streamID string
+	sendMs   int64
+	recvMs   int64
+	e2e      int64
+	inWindow bool
+}
+
+var (
+	samplesMu  sync.Mutex
+	samples    []sample
+	runStartMs int64
+	sentInWin  int64
 )
 
 // Statistics tracking
@@ -80,7 +105,7 @@ func generateMockJPEG() []byte {
 	return buf.Bytes()
 }
 
-func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf StreamConfig, jpegData []byte, wg *sync.WaitGroup) {
+func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf StreamConfig, frames [][]byte, wg *sync.WaitGroup) {
 	defer wg.Done()
 
 	stream, err := client.StreamFrames(ctx)
@@ -109,7 +134,12 @@ func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf 
 
 			atomic.AddInt64(&totalRecv, 1)
 			if res.StageTs != nil && res.StageTs.ClientCaptureMs > 0 {
-				e2e := time.Now().UnixMilli() - res.StageTs.ClientCaptureMs
+				nowMs := time.Now().UnixMilli()
+				e2e := nowMs - res.StageTs.ClientCaptureMs
+				inWin := res.StageTs.ClientCaptureMs >= runStartMs+int64(*warmup)*1000
+				samplesMu.Lock()
+				samples = append(samples, sample{streamConf.StreamID, res.StageTs.ClientCaptureMs, nowMs, e2e, inWin})
+				samplesMu.Unlock()
 				atomic.AddInt64(&latencySumMs, e2e)
 				atomic.AddInt64(&latencyCount, 1)
 
@@ -129,6 +159,14 @@ func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf 
 		targetFPS = 30.0
 	}
 	interval := time.Duration(float64(time.Second) / targetFPS)
+	// Random phase offset so independent cameras do not all fire on the same tick
+	if *jitterStart {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(rand.Int63n(int64(interval)))):
+		}
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -142,6 +180,7 @@ func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf 
 			frameID := fmt.Sprintf("%s-frame-%d-%d", streamConf.StreamID, frameCounter, time.Now().UnixNano())
 			captureTime := time.Now().UnixMilli()
 
+			jpegData := frames[(frameCounter-1)%len(frames)]
 			frame := &pb.ClientFrame{
 				JpegData:           jpegData,
 				StreamId:           streamConf.StreamID,
@@ -158,6 +197,9 @@ func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf 
 				return
 			}
 			atomic.AddInt64(&totalSent, 1)
+			if captureTime >= runStartMs+int64(*warmup)*1000 {
+				atomic.AddInt64(&sentInWin, 1)
+			}
 		}
 	}
 }
@@ -192,17 +234,71 @@ func main() {
 
 	client := pb.NewSchedulerStreamClient(conn)
 
-	// Pre-generate a mock JPEG frame to avoid CPU overhead during run
-	mockJPEG := generateMockJPEG()
-	log.Printf("Generated mock JPEG payload size: %d bytes", len(mockJPEG))
+	// Frames: real JPEGs from -jpeg-dir if given, else one pre-generated synthetic frame.
+	// If -jpeg-dir contains sub-folders (one per video), stream k plays sub-folder k (mod count),
+	// like independent cameras; otherwise every stream cycles through the same *.jpg files.
+	loadDir := func(dir string) [][]byte {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.jpg"))
+		sort.Strings(files)
+		var out [][]byte
+		for _, f := range files {
+			if b, err := os.ReadFile(f); err == nil {
+				out = append(out, b)
+			}
+		}
+		return out
+	}
+	var frameSets [][][]byte
+	if *jpegDir != "" {
+		entries, _ := os.ReadDir(*jpegDir)
+		var subs []string
+		for _, e := range entries {
+			if e.IsDir() {
+				subs = append(subs, filepath.Join(*jpegDir, e.Name()))
+			}
+		}
+		sort.Strings(subs)
+		for _, d := range subs {
+			if fs := loadDir(d); len(fs) > 0 {
+				frameSets = append(frameSets, fs)
+				log.Printf("Video %d: %d frames from %s", len(frameSets), len(fs), d)
+			}
+		}
+		if len(frameSets) == 0 {
+			if fs := loadDir(*jpegDir); len(fs) > 0 {
+				frameSets = append(frameSets, fs)
+				log.Printf("Loaded %d real JPEG frames from %s", len(fs), *jpegDir)
+			}
+		}
+	}
+	if len(frameSets) == 0 {
+		mockJPEG := generateMockJPEG()
+		frameSets = [][][]byte{{mockJPEG}}
+		log.Printf("Using synthetic mock JPEG payload size: %d bytes", len(mockJPEG))
+	}
+
+	// Select N streams (clone config entries if N exceeds config length)
+	streams := conf.Streams
+	if *numStreams > 0 && len(conf.Streams) > 0 {
+		streams = make([]StreamConfig, 0, *numStreams)
+		for i := 0; i < *numStreams; i++ {
+			sc := conf.Streams[i%len(conf.Streams)]
+			if i >= len(conf.Streams) {
+				sc.StreamID = fmt.Sprintf("%s-c%d", sc.StreamID, i)
+			}
+			streams = append(streams, sc)
+		}
+	}
+	log.Printf("Running %d streams at %.1f fps each for %ds (warmup %ds excluded from stats)", len(streams), *fps, *duration, *warmup)
+	runStartMs = time.Now().UnixMilli()
 
 	runCtx, runCancel := context.WithTimeout(context.Background(), time.Duration(*duration)*time.Second)
 	defer runCancel()
 
 	var wg sync.WaitGroup
-	for _, streamConf := range conf.Streams {
+	for i, streamConf := range streams {
 		wg.Add(1)
-		go runStream(runCtx, client, streamConf, mockJPEG, &wg)
+		go runStream(runCtx, client, streamConf, frameSets[i%len(frameSets)], &wg)
 	}
 
 	// Statistics reporter
@@ -247,5 +343,77 @@ func main() {
 	}()
 
 	wg.Wait()
+	// Allow in-flight results to drain briefly
+	time.Sleep(2 * time.Second)
+	writeResults(len(streams))
 	log.Println("Benchmark run completed successfully.")
+}
+
+func percentile(sorted []int64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(p/100.0*float64(len(sorted)-1) + 0.5)
+	return float64(sorted[idx])
+}
+
+func writeResults(nStreams int) {
+	samplesMu.Lock()
+	defer samplesMu.Unlock()
+
+	if *perFrameCSV != "" {
+		if f, err := os.Create(*perFrameCSV); err == nil {
+			var b strings.Builder
+			b.WriteString("stream_id,send_ms,recv_ms,e2e_ms,in_window\n")
+			for _, x := range samples {
+				fmt.Fprintf(&b, "%s,%d,%d,%d,%t\n", x.streamID, x.sendMs, x.recvMs, x.e2e, x.inWindow)
+			}
+			f.WriteString(b.String())
+			f.Close()
+		} else {
+			log.Printf("could not write %s: %v", *perFrameCSV, err)
+		}
+	}
+
+	var lat []int64
+	for _, x := range samples {
+		if x.inWindow {
+			lat = append(lat, x.e2e)
+		}
+	}
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	win := float64(*duration - *warmup)
+	if win <= 0 {
+		win = float64(*duration)
+	}
+	sent := atomic.LoadInt64(&sentInWin)
+	recv := int64(len(lat))
+	lossPct := 0.0
+	if sent > 0 {
+		lossPct = 100.0 * float64(sent-recv) / float64(sent)
+		if lossPct < 0 {
+			lossPct = 0
+		}
+	}
+	sum := map[string]interface{}{
+		"streams":        nStreams,
+		"fps_per_stream": *fps,
+		"duration_s":     *duration,
+		"warmup_s":       *warmup,
+		"sent_in_window": sent,
+		"recv_in_window": recv,
+		"loss_pct":       lossPct,
+		"goodput_fps":    float64(recv) / win,
+		"p50_ms":         percentile(lat, 50),
+		"p95_ms":         percentile(lat, 95),
+		"p99_ms":         percentile(lat, 99),
+	}
+	if len(lat) > 0 {
+		sum["max_ms"] = lat[len(lat)-1]
+	}
+	js, _ := json.MarshalIndent(sum, "", "  ")
+	fmt.Printf("[SUMMARY] %s\n", string(js))
+	if *summaryPath != "" {
+		os.WriteFile(*summaryPath, js, 0644)
+	}
 }

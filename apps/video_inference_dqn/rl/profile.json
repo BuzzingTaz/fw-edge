@@ -1,0 +1,42 @@
+{
+  "slo_ms": 100.0,
+  "max_inflight": 32,
+  "nodes": [
+    {
+      "name": "node1",
+      "svc_ms": 20.2,
+      "svc_cv": 0.08,
+      "decode_ms": 0.0,
+      "pre_ms": 2.5,
+      "post_ms": 1.0,
+      "energy_mj": 42.2
+    },
+    {
+      "name": "node2",
+      "svc_ms": 16.74,
+      "svc_cv": 0.08,
+      "decode_ms": 0.0,
+      "pre_ms": 2.5,
+      "post_ms": 2.5,
+      "energy_mj": 38.0
+    },
+    {
+      "name": "node3",
+      "svc_ms": 21.18,
+      "svc_cv": 0.08,
+      "decode_ms": 0.0,
+      "pre_ms": 5.0,
+      "post_ms": 2.5,
+      "energy_mj": 41.1
+    }
+  ],
+  "idle_w_per_node": 4.75,
+  "source": [
+    "results/calib_p0_30fps",
+    "results/calib_p0_50fps",
+    "results/calib_p1_30fps",
+    "results/calib_p1_50fps",
+    "results/calib_p4_30fps",
+    "results/calib_p4_50fps"
+  ]
+}

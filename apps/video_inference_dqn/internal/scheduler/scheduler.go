@@ -1,12 +1,14 @@
 package scheduler
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +25,8 @@ type Frame struct {
 	StreamID   string
 	PickedNode string
 	StageTS    StageTimestamps
+	Feats      []float64 // scheduler state at decision time (RL features)
+	Action     int       // chosen node index, or len(nodes) for a shed
 }
 
 // StageTimestamps tracks latency at each pipeline stage (all in milliseconds)
@@ -128,6 +132,7 @@ type Scheduler struct {
 	LastSelectedNode   string
 	LastSelectedPolicy int
 	DroppedFrames      int64
+	ShedFrames         int64 // frames deliberately skipped by a shedding policy (subset of DroppedFrames)
 	SchedulerQueueLen  int64
 
 	// Per-stage latency aggregations (updated every second)
@@ -175,6 +180,25 @@ type Scheduler struct {
 
 	// Policy Override
 	ForcedPolicy int
+
+	// DisableFailover turns off the in-flight>=60 safety override so that
+	// pinned / round-robin baselines are measured as pure policies.
+	DisableFailover bool
+
+	// MaxInFlight: frames are dropped (and counted) at the scheduler when the
+	// chosen node already has this many frames in flight. 0 = default 500.
+	MaxInFlight int
+
+	rrCounter uint64
+}
+
+// SetExploration sets the scheduler-side epsilon-greedy parameters.
+// Use eps=0, min=0 for evaluation runs (no random actions).
+func (s *Scheduler) SetExploration(eps, epsMin float64) {
+	s.StatsMu.Lock()
+	s.epsilon = eps
+	s.epsilonMin = epsMin
+	s.StatsMu.Unlock()
 }
 
 func NewScheduler(nodes Nodes, dqnURL string, windowConfig WindowConfig) *Scheduler {
@@ -264,11 +288,18 @@ func (s *Scheduler) latencyAggregator() {
 			continue
 		}
 
+		flushFrameStagesCSV()
+		flushDecisionCSV()
+
 		var sum PerStageLatency
 		var count int
+		cutoff := time.Now().UnixMilli() - 1000
 		for _, r := range records {
 			if r.Stages.TotalEndToEnd <= 0 {
 				continue // incomplete record
+			}
+			if r.Timestamp < cutoff {
+				continue // per-second average: only frames completed in the last 1 s
 			}
 			sum.Stage1_ClientToScheduler += r.Stages.Stage1_ClientToScheduler
 			sum.Stage2_SchedulerDecision += r.Stages.Stage2_SchedulerDecision
@@ -312,13 +343,13 @@ func (s *Scheduler) GetAvgStageLatency() PerStageLatency {
 
 // frameTrackerCleanup removes old frame entries and recovers leaked inFlight counters
 func (s *Scheduler) frameTrackerCleanup() {
-	ticker := time.NewTicker(500 * time.Millisecond)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	for range ticker.C {
 		s.frameTrackerMu.Lock()
 		now := time.Now().UnixMilli()
 		for id, f := range s.frameTracker {
-			if now-f.Timestamp > 1000 { // 1 second timeout for unreturned frames
+			if now-f.Timestamp > 30000 { // 30 second safety timeout for truly lost frames
 				if f.PickedNode != "" {
 					s.DecrementInFlight(f.PickedNode)
 				}
@@ -450,6 +481,9 @@ func (s *Scheduler) QueryDQNSidecar(state []float64) (int, []float64, float64, f
 		return 0, nil, 0, httpDur, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, nil, 0, httpDur, fmt.Errorf("dqn sidecar returned HTTP %d", resp.StatusCode)
+	}
 
 	var result struct {
 		Action             int       `json:"action"`
@@ -554,40 +588,71 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 	}
 	s.metricsMu.RUnlock()
 
+	var feats []float64
+	if (action >= PolicySED && action <= PolicyRL) || action == PolicyMetaRL || decisionLogEnabled() {
+		feats = s.rlFeatures()
+	}
+	frame.Feats = feats
+	statAction := action // what the dashboard's "Policy k" counters record
+
 	switch action {
+	case PolicySED, PolicySEDShed, PolicyRL:
+		pickedNode = s.selectByPolicy(action, feats)
+	case PolicyMetaRL:
+		sub := s.metaChoose(feats)
+		statAction = sub
+		pickedNode = s.runSubPolicy(sub)
 	case 0:
 		pickedNode = s.nodes[0]
-		if s.GetInFlight(pickedNode) >= 15 {
-			pickedNode = s.findBestNode(metrics)
-			action = 3
-		}
 	case 1:
-		s.rrMutex.Lock()
-		for i := 0; i < len(s.nodes); i++ {
-			candidate := s.nodes[s.rrIndex]
-			s.rrIndex = (s.rrIndex + 1) % len(s.nodes)
-			if s.GetInFlight(candidate) < 15 {
-				pickedNode = candidate
-				break
-			}
+		if len(s.nodes) > 1 {
+			pickedNode = s.nodes[1]
+		} else {
+			pickedNode = s.nodes[0]
 		}
-		if pickedNode == "" {
-			pickedNode = s.findBestNode(metrics)
-			action = 3
-		}
-		s.rrMutex.Unlock()
 	case 2:
 		pickedNode = s.findBestNode(metrics)
+	case 3: // Round-robin baseline (forced policy only)
+		i := atomic.AddUint64(&s.rrCounter, 1)
+		pickedNode = s.nodes[int(i-1)%len(s.nodes)]
+	case 4: // Pin to Node 3 (forced policy only)
+		pickedNode = s.nodes[len(s.nodes)-1]
+	case 5: // Least in-flight baseline (forced policy only)
+		pickedNode = s.nodes[0]
+		best := s.GetInFlight(pickedNode)
+		for _, n := range s.nodes[1:] {
+			if v := s.GetInFlight(n); v < best {
+				best = v
+				pickedNode = n
+			}
+		}
 	default:
 		pickedNode = s.findBestNode(metrics)
-		action = 3
 	}
 
-	if s.GetInFlight(pickedNode) >= 15 {
+	if pickedNode == ShedNode {
+		frame.Action = len(s.nodes)
+		stageTS.SchedulerDecisionMs = time.Now().UnixMilli()
+		s.StatsMu.Lock()
+		s.TotalFrames++
+		s.PolicyFrames[statAction]++
+		s.ShedFrames++
+		s.DecisionTime = time.Since(startDecision).Seconds() * 1000.0
+		s.LastSelectedPolicy = statAction
+		s.StatsMu.Unlock()
+		return Node(ShedNode), action, stageTS
+	}
+
+	// Safety failover only under extreme node backlog (> 60 in-flight frames)
+	if !s.DisableFailover && s.GetInFlight(pickedNode) >= 60 {
 		pickedNode = s.findBestNode(metrics)
-		action = 3
 	}
 
+	for i, n := range s.nodes {
+		if n == pickedNode {
+			frame.Action = i
+		}
+	}
 	decisionDur := time.Since(startDecision).Seconds() * 1000.0
 	stageTS.SchedulerDecisionMs = time.Now().UnixMilli()
 
@@ -595,7 +660,7 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 	s.StatsMu.Lock()
 	s.TotalFrames++
 	s.NodeFrames[pickedNode]++
-	s.PolicyFrames[action]++
+	s.PolicyFrames[statAction]++
 	s.DqnInferenceTime = dqnDur
 	s.DecisionTime = decisionDur
 	if isExploration {
@@ -606,7 +671,7 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 		s.ExploitationTime = exploitTime
 	}
 	s.LastSelectedNode = pickedNode
-	s.LastSelectedPolicy = action
+	s.LastSelectedPolicy = statAction
 	s.StatsMu.Unlock()
 
 	return Node(pickedNode), action, stageTS
@@ -647,20 +712,37 @@ func (s *Scheduler) ScheduleFrame(frame *Frame) {
 	s.frameTracker[frame.FrameID] = frame
 	s.frameTrackerMu.Unlock()
 
+	rlObserveArrival()
+
 	// If window scheduling is disabled, dispatch immediately
 	if !s.windowConfig.Enabled || s.windowConfig.WindowSize <= 1 {
-		pickedNode, _, stageTS := s.SelectNodeHierarchical(frame)
+		pickedNode, policy, stageTS := s.SelectNodeHierarchical(frame)
 		frame.PickedNode = string(pickedNode)
 		frame.StageTS = stageTS
 
-		inFlight := s.GetInFlight(string(pickedNode))
-		if inFlight > 30 {
+		if string(pickedNode) == ShedNode {
 			s.IncrementDroppedFrames()
 			s.frameTrackerMu.Lock()
 			delete(s.frameTracker, frame.FrameID)
 			s.frameTrackerMu.Unlock()
+			logDecision(frame.FrameID, policy, frame.Action, 1, frame.Feats)
 			return
 		}
+
+		inFlight := s.GetInFlight(string(pickedNode))
+		maxIF := s.MaxInFlight
+		if maxIF <= 0 {
+			maxIF = 500
+		}
+		if int(inFlight) > maxIF {
+			s.IncrementDroppedFrames()
+			s.frameTrackerMu.Lock()
+			delete(s.frameTracker, frame.FrameID)
+			s.frameTrackerMu.Unlock()
+			logDecision(frame.FrameID, policy, frame.Action, 2, frame.Feats)
+			return
+		}
+		logDecision(frame.FrameID, policy, frame.Action, 0, frame.Feats)
 
 		if s.OnDispatch != nil {
 			s.OnDispatch(pickedNode, frame)
@@ -783,6 +865,14 @@ func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultT
 			RawTS:     frame.StageTS,
 		}
 
+		if stages.TotalEndToEnd > 0 {
+			writeFrameStagesRow(record)
+		}
+		dispatchToResult := stages.Stage2_SchedulerDecision + stages.Stage3_SchedulerToCompute +
+			stages.Stage4_ComputeToPython + stages.Stage5_PythonDecode + stages.Stage6_YOLOInference +
+			stages.Stage7_PythonToCompute + stages.Stage8_ComputeToScheduler
+		rlObserveResult(nodeName, stages.Stage6_YOLOInference, dispatchToResult)
+
 		latencyRecordsMu.Lock()
 		latencyRecords = append(latencyRecords, record)
 		if len(latencyRecords) > maxLatencyRecords {
@@ -793,6 +883,48 @@ func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultT
 		delete(s.frameTracker, frameID)
 	}
 	s.frameTrackerMu.Unlock()
+}
+
+// ---- Per-frame stage log (one row per completed frame, with the node used) ----
+var (
+	frameCSVMu sync.Mutex
+	frameCSV   *bufio.Writer
+)
+
+// EnableFrameStagesCSV starts writing one CSV row per completed frame.
+func EnableFrameStagesCSV(path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	frameCSVMu.Lock()
+	frameCSV = bufio.NewWriterSize(f, 1<<16)
+	frameCSV.WriteString("frame_id,stream_id,node,result_ms,s1,s2,s3,s4,s5,s6,s7,s8,s9,e2e_ms\n")
+	frameCSVMu.Unlock()
+	return nil
+}
+
+func writeFrameStagesRow(r *FrameLatencyRecord) {
+	frameCSVMu.Lock()
+	defer frameCSVMu.Unlock()
+	if frameCSV == nil {
+		return
+	}
+	st := r.Stages
+	fmt.Fprintf(frameCSV, "%s,%s,%s,%d,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+		r.FrameID, r.StreamID, r.NodeName, r.Timestamp,
+		st.Stage1_ClientToScheduler, st.Stage2_SchedulerDecision, st.Stage3_SchedulerToCompute,
+		st.Stage4_ComputeToPython, st.Stage5_PythonDecode, st.Stage6_YOLOInference,
+		st.Stage7_PythonToCompute, st.Stage8_ComputeToScheduler, st.Stage9_SchedulerToFrontend,
+		st.TotalEndToEnd)
+}
+
+func flushFrameStagesCSV() {
+	frameCSVMu.Lock()
+	if frameCSV != nil {
+		frameCSV.Flush()
+	}
+	frameCSVMu.Unlock()
 }
 
 // RecordFrontendSend records when a result is written to the frontend WebSocket/client

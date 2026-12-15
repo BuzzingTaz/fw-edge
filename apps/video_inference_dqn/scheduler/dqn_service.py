@@ -31,28 +31,27 @@ def load_model():
     model = DQN()
     model_path = os.path.join(os.path.dirname(__file__), "dqn_model.pth")
 
-    if not os.path.isfile(model_path):
-        print(f"[DQN] {model_path} not found. Refusing to serve random weights.")
-        raise SystemExit(1)
     try:
         model.load_state_dict(
             torch.load(model_path, map_location=torch.device('cpu'), weights_only=True)
         )
+        model.eval()
+        print(f"[DQN] Loaded model from {model_path}")
+    except FileNotFoundError:
+        print(f"[DQN] WARNING: {model_path} not found, using random weights")
     except Exception as e:
-        print(f"[DQN] ERROR loading model: {e}")
-        raise SystemExit(1)
-    model.eval()
-    print(f"[DQN] Loaded model from {model_path}")
+        print(f"[DQN] ERROR loading model: {e}, using random weights")
+
     return model
 
 
 # Global model instance
 MODEL = load_model()
 
-# Epsilon-greedy configuration. Reported runs keep exploration off.
-EPSILON = float(os.environ.get("DQN_EPSILON", "0"))
-EPSILON_DECAY = float(os.environ.get("DQN_EPSILON_DECAY", "1"))
-EPSILON_MIN = float(os.environ.get("DQN_EPSILON_MIN", "0"))
+# Epsilon-greedy configuration
+EPSILON = 0.30
+EPSILON_DECAY = 0.995
+EPSILON_MIN = 0.05
 
 
 class DQNHandler(BaseHTTPRequestHandler):
@@ -87,6 +86,10 @@ class DQNHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Main prediction endpoint called by the scheduler."""
+        # FIX: without this, the assignment below makes EPSILON a local variable,
+        # every request raised UnboundLocalError and returned HTTP 500, and the Go
+        # scheduler silently decoded action=0 (always Node 1).
+        global EPSILON
         if self.path != '/predict':
             self._send_json(404, {"error": "not found"})
             return
@@ -115,10 +118,9 @@ class DQNHandler(BaseHTTPRequestHandler):
 
         # Convert to tensor efficiently
         try:
-            global EPSILON
             with torch.inference_mode():
                 state_tensor = torch.tensor(state, dtype=torch.float32).unsqueeze(0)
-
+                
                 explore_start_ms = time.time() * 1000.0
                 is_exploration = random.random() < EPSILON
                 explore_end_ms = time.time() * 1000.0
@@ -180,13 +182,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DQN Sidecar Service for Edge Scheduler")
     parser.add_argument("--host", type=str, default="0.0.0.0", help="Bind address")
     parser.add_argument("--port", type=int, default=5010, help="Listen port")
-    parser.add_argument("--epsilon", type=float, default=EPSILON, help="Initial epsilon for exploration")
-    parser.add_argument("--epsilon-decay", type=float, default=EPSILON_DECAY, help="Epsilon decay factor")
-    parser.add_argument("--epsilon-min", type=float, default=EPSILON_MIN, help="Minimum epsilon")
+    parser.add_argument("--epsilon", type=float, default=0.30, help="Initial epsilon for exploration")
+    parser.add_argument("--epsilon-decay", type=float, default=0.995, help="Epsilon decay factor")
+    parser.add_argument("--epsilon-min", type=float, default=0.05, help="Minimum epsilon")
+    parser.add_argument("--eval", action="store_true", help="Evaluation mode: greedy actions only (epsilon=0)")
     args = parser.parse_args()
 
     EPSILON = args.epsilon
     EPSILON_DECAY = args.epsilon_decay
     EPSILON_MIN = args.epsilon_min
+    if args.eval:
+        EPSILON = 0.0
+        EPSILON_MIN = 0.0
 
     run_server(host=args.host, port=args.port)

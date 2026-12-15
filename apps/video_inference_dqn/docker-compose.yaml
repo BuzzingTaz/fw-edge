@@ -32,6 +32,8 @@ services:
       - -node3-addr=127.0.0.1:9993
       - -dqn-addr=http://127.0.0.1:5010
       - -policy=-1
+      - -epsilon=0
+      - -epsilon-min=0
     environment:
       - APP_ID=video_inference_dqn
       - COMPONENT_ID=scheduler
@@ -44,7 +46,7 @@ services:
       dockerfile: apps/video_inference_dqn/Dockerfile.python
     network_mode: host
     working_dir: /app
-    command: ["python3", "apps/video_inference_dqn/scheduler/dqn_service.py"]
+    command: ["python3", "apps/video_inference_dqn/scheduler/dqn_service.py", "--eval"]
     environment:
       - DQN_EPSILON=0
 

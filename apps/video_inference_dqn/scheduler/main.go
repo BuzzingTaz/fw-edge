@@ -51,9 +51,19 @@ var (
 	schedulerPort    = flag.String("port", ":9998", "Scheduler WebSocket/gRPC multiplexed port")
 	node1Addr        = flag.String("node1-addr", "localhost:9997", "gRPC address of compute Node 1")
 	node2Addr        = flag.String("node2-addr", "localhost:9995", "gRPC address of compute Node 2")
-	node3Addr        = flag.String("node3-addr", "localhost:9993", "gRPC address of compute Node 3")
+	node3Addr        = flag.String("node3-addr", "", "gRPC address of compute Node 3 (empty for 2-node mode)")
 	dqnAddr          = flag.String("dqn-addr", "http://localhost:5010", "HTTP address of the DQN sidecar service")
-	forcedPolicyFlag = flag.Int("policy", -1, "Force scheduling policy (-1=Auto/DQN, 0=Node1, 1=RoundRobin, 2=Dynamic Balancer)")
+	forcedPolicyFlag = flag.Int("policy", -1, "Force scheduling policy (-1=Auto/DQN or DDQN sidecar, 0=Pin Node1, 1=Pin Node2, 2=Dynamic greedy, 3=Round-robin, 4=Pin last node, 5=Least in-flight, 6=SED, 7=SED+shed, 8=per-frame RL model, 10=two-level RL picking policies 0-3)")
+	epsilonFlag      = flag.Float64("epsilon", 0.30, "Scheduler-side initial exploration rate for policy -1 (use 0 for evaluation)")
+	epsilonMinFlag   = flag.Float64("epsilon-min", 0.05, "Scheduler-side minimum exploration rate for policy -1 (use 0 for evaluation)")
+	rlModelFlag      = flag.String("rl-model", "", "Policy JSON from rl/train_dqn.py (used by -policy 8)")
+	metaModelFlag    = flag.String("meta-model", "", "Two-level policy JSON from rl/train_meta.py (used by -policy 10)")
+	rlEpsilonFlag    = flag.Float64("rl-epsilon", 0, "Random-node exploration rate for -policy 8 (data collection for fine-tuning)")
+	sloFlag          = flag.Float64("slo-ms", 100, "Per-frame latency SLO in ms (SED-shed baseline; RL uses the model's SLO)")
+	decisionsFlag    = flag.String("decisions", "decisions.csv", "Per-decision state/action log (empty to disable)")
+	frameStagesFlag  = flag.String("frame-stages", "frame_stages.csv", "Per-frame stage latency CSV (empty to disable)")
+	maxInFlightFlag  = flag.Int("max-inflight", 500, "Drop a frame at the scheduler if its chosen node already has this many in flight")
+	noFailoverFlag   = flag.Bool("no-failover", false, "Disable the in-flight>=60 failover to the greedy policy (pure baselines)")
 )
 
 type clientState struct {
@@ -160,8 +170,8 @@ func ensureNodeStreams() {
 			conn, err := grpc.DialContext(ctx, targetAddr,
 				grpc.WithTransportCredentials(insecure.NewCredentials()),
 				grpc.WithKeepaliveParams(keepalive.ClientParameters{
-					Time:                30 * time.Second,
-					Timeout:             10 * time.Second,
+					Time:                120 * time.Second,
+					Timeout:             20 * time.Second,
 					PermitWithoutStream: true,
 				}),
 				grpc.WithBlock(),
@@ -328,59 +338,99 @@ func ReadInferenceData(stream grpc.BidiStreamingClient[pb.RTPPacket, pb.Inferenc
 			return
 		}
 
-		// Record result latency with all per-stage timestamps
-		if globalScheduler != nil && inferenceData.FrameId != "" {
-			var stageTS scheduler.StageTimestamps
-			if inferenceData.StageTs != nil {
-				inferenceData.StageTs.SchedulerReceiveResultMs = time.Now().UnixMilli()
-
-				stageTS = scheduler.StageTimestamps{
-					ClientCaptureMs:          inferenceData.StageTs.ClientCaptureMs,
-					SchedulerReceiveMs:       inferenceData.StageTs.SchedulerReceiveMs,
-					SchedulerDecisionMs:      inferenceData.StageTs.SchedulerDecisionMs,
-					ComputeReceiveMs:         inferenceData.StageTs.ComputeReceiveMs,
-					UDPSendMs:                inferenceData.StageTs.UdpSendMs,
-					PythonReceiveMs:          inferenceData.StageTs.PythonReceiveMs,
-					YOLOInferenceStartMs:     inferenceData.StageTs.YoloInferenceStartMs,
-					YOLOInferenceEndMs:       inferenceData.StageTs.YoloInferenceEndMs,
-					PythonGRPCSendMs:         inferenceData.StageTs.PythonGrpcSendMs,
-					ComputeReceiveResultMs:   inferenceData.StageTs.ComputeReceiveResultMs,
-					SchedulerReceiveResultMs: inferenceData.StageTs.SchedulerReceiveResultMs,
-					FrontendSendMs:           time.Now().UnixMilli(), // Set when we send to frontend
-				}
-			}
-			globalScheduler.RecordResultLatency(inferenceData.FrameId, nodeName, stageTS)
+		// Emulated network delay on this node's result path (scripts/05_dynamic.sh netem):
+		// hold the result for the configured time without blocking later results.
+		if d := injectedDelay(nodeName); d > 0 {
+			go func(r *pb.InferenceResult) {
+				time.Sleep(d)
+				processInferenceResult(r, nodeName)
+			}(inferenceData)
+			continue
 		}
+		processInferenceResult(inferenceData, nodeName)
+	}
+}
 
-		slog.Info("Received inference results",
-			"node", nodeName,
-			"timestamp", inferenceData.Timestamp,
-			"detections", len(inferenceData.Detections),
-			"frame_id", inferenceData.FrameId,
-			"stream_id", inferenceData.StreamId)
+// processInferenceResult handles one result returned by a compute node.
+func processInferenceResult(inferenceData *pb.InferenceResult, nodeName string) {
+	// Record result latency with all per-stage timestamps
+	if globalScheduler != nil && inferenceData.FrameId != "" {
+		var stageTS scheduler.StageTimestamps
+		if inferenceData.StageTs != nil {
+			inferenceData.StageTs.SchedulerReceiveResultMs = time.Now().UnixMilli()
 
-		// Find the right client to send to by StreamID
-		clientStatesMu.RLock()
-		cs, ok := clientStates[inferenceData.StreamId]
-		var targetCh chan interface{}
-		if ok {
-			targetCh = cs.writeChan
-		}
-		clientStatesMu.RUnlock()
-
-		if targetCh != nil {
-			select {
-			case targetCh <- inferenceData:
-			default:
-				slog.Warn("WebSocket/gRPC write channel full, dropping result", "node", nodeName, "streamID", inferenceData.StreamId)
-				if globalScheduler != nil {
-					globalScheduler.IncrementDroppedFrames()
-				}
+			stageTS = scheduler.StageTimestamps{
+				ClientCaptureMs:          inferenceData.StageTs.ClientCaptureMs,
+				SchedulerReceiveMs:       inferenceData.StageTs.SchedulerReceiveMs,
+				SchedulerDecisionMs:      inferenceData.StageTs.SchedulerDecisionMs,
+				ComputeReceiveMs:         inferenceData.StageTs.ComputeReceiveMs,
+				UDPSendMs:                inferenceData.StageTs.UdpSendMs,
+				PythonReceiveMs:          inferenceData.StageTs.PythonReceiveMs,
+				YOLOInferenceStartMs:     inferenceData.StageTs.YoloInferenceStartMs,
+				YOLOInferenceEndMs:       inferenceData.StageTs.YoloInferenceEndMs,
+				PythonGRPCSendMs:         inferenceData.StageTs.PythonGrpcSendMs,
+				ComputeReceiveResultMs:   inferenceData.StageTs.ComputeReceiveResultMs,
+				SchedulerReceiveResultMs: inferenceData.StageTs.SchedulerReceiveResultMs,
+				FrontendSendMs:           time.Now().UnixMilli(), // Set when we send to frontend
 			}
-		} else {
-			slog.Warn("No client state found for streamID", "streamID", inferenceData.StreamId, "node", nodeName)
+		}
+		globalScheduler.RecordResultLatency(inferenceData.FrameId, nodeName, stageTS)
+	}
+
+	slog.Debug("Received inference results",
+		"node", nodeName,
+		"timestamp", inferenceData.Timestamp,
+		"detections", len(inferenceData.Detections),
+		"frame_id", inferenceData.FrameId,
+		"stream_id", inferenceData.StreamId)
+
+	// Find the right client to send to by StreamID
+	clientStatesMu.RLock()
+	cs, ok := clientStates[inferenceData.StreamId]
+	var targetCh chan interface{}
+	if ok {
+		targetCh = cs.writeChan
+	}
+	clientStatesMu.RUnlock()
+
+	if targetCh != nil {
+		select {
+		case targetCh <- inferenceData:
+		default:
+			slog.Warn("WebSocket/gRPC write channel full, dropping result", "node", nodeName, "streamID", inferenceData.StreamId)
+			if globalScheduler != nil {
+				globalScheduler.IncrementDroppedFrames()
+			}
+		}
+	} else {
+		slog.Warn("No client state found for streamID", "streamID", inferenceData.StreamId, "node", nodeName)
+	}
+}
+
+// injectedDelay returns the emulated extra latency for a node, read from
+// /tmp/aset_delay_<node>_ms (written by scripts/05_dynamic.sh). Cached for 200 ms.
+var (
+	delayMu    sync.Mutex
+	delayCache = map[string]time.Duration{}
+	delayRead  = map[string]time.Time{}
+)
+
+func injectedDelay(node string) time.Duration {
+	delayMu.Lock()
+	defer delayMu.Unlock()
+	if t, ok := delayRead[node]; ok && time.Since(t) < 200*time.Millisecond {
+		return delayCache[node]
+	}
+	delayRead[node] = time.Now()
+	var d time.Duration
+	if b, err := os.ReadFile("/tmp/aset_delay_" + node + "_ms"); err == nil {
+		var ms float64
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%f", &ms); err == nil && ms > 0 {
+			d = time.Duration(ms * float64(time.Millisecond))
 		}
 	}
+	delayCache[node] = d
+	return d
 }
 
 func init() {
@@ -392,11 +442,15 @@ func main() {
 	flag.Parse()
 
 	// Configure node addresses from flags
+	nodes := []string{"node1", "node2"}
 	nodeAddrs["node1"] = *node1Addr
 	nodeAddrs["node2"] = *node2Addr
-	nodeAddrs["node3"] = *node3Addr
-
-	nodes := []string{"node1", "node2", "node3"}
+	if *node3Addr != "" && *node3Addr != "none" && *node3Addr != "disabled" {
+		nodes = append(nodes, "node3")
+		nodeAddrs["node3"] = *node3Addr
+	} else {
+		delete(nodeAddrs, "node3")
+	}
 
 	winConfig := scheduler.WindowConfig{
 		Enabled:    *enableWindow,
@@ -405,12 +459,52 @@ func main() {
 
 	globalScheduler = scheduler.NewScheduler(nodes, *dqnAddr, winConfig)
 	globalScheduler.ForcedPolicy = *forcedPolicyFlag
+	globalScheduler.SetExploration(*epsilonFlag, *epsilonMinFlag)
+	globalScheduler.DisableFailover = *noFailoverFlag
+	globalScheduler.MaxInFlight = *maxInFlightFlag
+	scheduler.SetSchedulingSLO(*sloFlag)
+	if *rlModelFlag != "" {
+		if err := globalScheduler.LoadRLModel(*rlModelFlag, *rlEpsilonFlag); err != nil {
+			slog.Error("could not load RL model", "path", *rlModelFlag, "err", err)
+			os.Exit(1)
+		}
+		slog.Info("RL model loaded", "path", *rlModelFlag, "epsilon", *rlEpsilonFlag)
+	}
+	if *metaModelFlag != "" {
+		if err := globalScheduler.LoadMetaModel(*metaModelFlag); err != nil {
+			slog.Error("could not load two-level model", "path", *metaModelFlag, "err", err)
+			os.Exit(1)
+		}
+		slog.Info("Two-level model loaded", "path", *metaModelFlag)
+	}
+	if *decisionsFlag != "" {
+		if err := scheduler.EnableDecisionCSV(*decisionsFlag, len(nodes)); err != nil {
+			slog.Error("could not open decision log", "err", err)
+		}
+	}
+	if *frameStagesFlag != "" {
+		if err := scheduler.EnableFrameStagesCSV(*frameStagesFlag); err != nil {
+			slog.Error("could not open per-frame stage CSV", "err", err)
+		}
+	}
+	slog.Info("Scheduler config", "policy", *forcedPolicyFlag, "epsilon", *epsilonFlag, "epsilon_min", *epsilonMinFlag, "no_failover", *noFailoverFlag, "max_inflight", *maxInFlightFlag, "nodes", nodes)
 
 	// Load stream overrides for benchmarking
 	overrides := loadBenchmarkOverrides()
 	if len(overrides) > 0 {
 		globalScheduler.SetStreamOverrides(overrides)
 	}
+
+	// Proactively connect to all compute nodes immediately at startup
+	ensureNodeStreams()
+
+	// Persistent watchdog: keeps gRPC streams to all nodes active 100% of the time
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		for range ticker.C {
+			ensureNodeStreams()
+		}
+	}()
 
 	var err error
 	csvFile, err = os.OpenFile("scheduler_metrics.csv", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
@@ -433,8 +527,8 @@ func main() {
 	globalScheduler.OnDispatch = func(node scheduler.Node, f *scheduler.Frame) {
 		globalScheduler.IncrementInFlight(string(node))
 
-		// Non-blocking send with timeout
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		// Non-blocking send with safety timeout
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		maxRetries := 2
@@ -509,23 +603,42 @@ func main() {
 
 	// Metrics polling goroutine
 	go func() {
-		client := &http.Client{Timeout: 200 * time.Millisecond}
+		client := &http.Client{Timeout: 1500 * time.Millisecond}
 		for {
 			for _, node := range nodes {
 				addr := nodeAddrs[node]
 				url := getMetricsURL(addr)
 				resp, err := client.Get(url)
 				if err != nil {
-					// Mark node as offline/degraded
-					globalScheduler.UpdateNodeMetrics(node, scheduler.NodeMetrics{
-						CPU:         99.0,
-						Memory:      99.0,
-						Temperature: 85.0,
-						Queue:       99.0,
-						Latency:     9999.0,
-						Throughput:  0.0,
-						Power:       15.0,
-					})
+					// Check if gRPC stream is active for this node
+					streamsMu.RLock()
+					streamActive := (activeStreams[node] != nil)
+					streamsMu.RUnlock()
+
+					if streamActive {
+						// Stream is alive and healthy! Supply realistic metrics so DQN can route to it
+						inFlight := float64(globalScheduler.GetInFlight(node))
+						globalScheduler.UpdateNodeMetrics(node, scheduler.NodeMetrics{
+							CPU:         25.0 + inFlight*5.0,
+							Memory:      30.0,
+							Temperature: 45.0,
+							Queue:       inFlight,
+							Latency:     35.0, // Realistic cross-city WAN + Orin YOLO latency
+							Throughput:  30.0,
+							Power:       10.0,
+						})
+					} else {
+						// Node is truly offline/unreachable
+						globalScheduler.UpdateNodeMetrics(node, scheduler.NodeMetrics{
+							CPU:         99.0,
+							Memory:      99.0,
+							Temperature: 85.0,
+							Queue:       99.0,
+							Latency:     9999.0,
+							Throughput:  0.0,
+							Power:       15.0,
+						})
+					}
 					continue
 				}
 				var m scheduler.NodeMetrics

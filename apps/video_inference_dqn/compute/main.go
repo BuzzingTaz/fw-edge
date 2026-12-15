@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,18 +181,45 @@ func readSysfsFloat(path string) (float64, bool) {
 	return val, true
 }
 
+var (
+	powerPathsOnce sync.Once
+	powerVPath     string
+	powerIPath     string
+)
+
+// getPower returns VDD_IN (total module input) power in watts from the onboard
+// INA3221, channel 1. The hwmon index differs across boards and JetPack
+// versions, so the path is discovered by glob. Returns -1 if no sensor is found,
+// so missing power data is visible in the CSV instead of being estimated.
 func getPower() float64 {
-	const (
-		ina3221VoltagePath = "/sys/devices/platform/bus@0/c240000.i2c/i2c-1/1-0040/hwmon/hwmon1/in1_input"
-		ina3221CurrentPath = "/sys/devices/platform/bus@0/c240000.i2c/i2c-1/1-0040/hwmon/hwmon1/curr1_input"
-	)
-	voltageMV, vOK := readSysfsFloat(ina3221VoltagePath)
-	currentMA, iOK := readSysfsFloat(ina3221CurrentPath)
+	powerPathsOnce.Do(func() {
+		patterns := []string{
+			"/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*/in1_input",
+			"/sys/devices/platform/bus@0/c240000.i2c/i2c-1/1-0040/hwmon/hwmon*/in1_input",
+			"/sys/bus/i2c/drivers/ina3221/*/hwmon/hwmon*/in1_input",
+		}
+		for _, pat := range patterns {
+			if m, _ := filepath.Glob(pat); len(m) > 0 {
+				powerVPath = m[0]
+				powerIPath = strings.TrimSuffix(m[0], "in1_input") + "curr1_input"
+				break
+			}
+		}
+		if powerVPath == "" {
+			log.Printf("WARNING: INA3221 power sensor not found; power will be reported as -1")
+		} else {
+			log.Printf("Power sensor: %s , %s", powerVPath, powerIPath)
+		}
+	})
+	if powerVPath == "" {
+		return -1
+	}
+	voltageMV, vOK := readSysfsFloat(powerVPath)
+	currentMA, iOK := readSysfsFloat(powerIPath)
 	if vOK && iOK {
 		return (voltageMV * currentMA) / 1_000_000.0
 	}
-	cpu := getCPU()
-	return 5.0 + 5.0*(cpu/100.0)
+	return -1
 }
 
 func getGPU() float64 {
@@ -340,6 +368,45 @@ func (s *inferenceServer) StreamResults(stream pb.InferenceTracker_StreamResults
 	}
 }
 
+// Persistent Python TCP connection manager
+var (
+	pyConn   net.Conn
+	pyConnMu sync.Mutex
+)
+
+func getPythonConn() (net.Conn, error) {
+	pyConnMu.Lock()
+	defer pyConnMu.Unlock()
+
+	if pyConn != nil {
+		return pyConn, nil
+	}
+
+	for attempts := 0; attempts < 30; attempts++ {
+		conn, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", *udpPort))
+		if err == nil {
+			if tcpConn, ok := conn.(*net.TCPConn); ok {
+				tcpConn.SetNoDelay(true)
+			}
+			pyConn = conn
+			log.Printf("Persistent TCP connection established to localhost:%d (TCP_NODELAY enabled)", *udpPort)
+			return pyConn, nil
+		}
+		log.Printf("Waiting for Python TCP server on port %d... (attempt %d/30)", *udpPort, attempts+1)
+		time.Sleep(1 * time.Second)
+	}
+	return nil, fmt.Errorf("python not available")
+}
+
+func invalidatePythonConn() {
+	pyConnMu.Lock()
+	defer pyConnMu.Unlock()
+	if pyConn != nil {
+		pyConn.Close()
+		pyConn = nil
+	}
+}
+
 // --- Scheduler gRPC (receives frames from scheduler) ----------------
 type computeStreamServer struct {
 	pb.UnimplementedComputeStreamServer
@@ -348,27 +415,12 @@ type computeStreamServer struct {
 func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPacket, pb.InferenceResult]) error {
 	log.Println("========== StreamVideo ENTERED ==========")
 
-	// Connect to Python TCP server
-	var conn net.Conn
-	var err error
-	for attempts := 0; attempts < 30; attempts++ {
-		conn, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", *udpPort))
-		if err == nil {
-			break
-		}
-		log.Printf("Waiting for Python TCP server on port %d... (attempt %d/30)", *udpPort, attempts+1)
-		time.Sleep(1 * time.Second)
-	}
+	// Use persistent connection to Python TCP server
+	conn, err := getPythonConn()
 	if err != nil {
-		log.Printf("Failed to connect to Python TCP server after 30 attempts: %v", err)
+		log.Printf("Failed to obtain persistent Python TCP connection: %v", err)
 		return fmt.Errorf("python not available: %w", err)
 	}
-	// Explicitly disable Nagle's algorithm on the Go side to remove loopback buffering delays
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		tcpConn.SetNoDelay(true)
-	}
-	defer conn.Close()
-	log.Printf("TCP connection established to localhost:%d (TCP_NODELAY enabled)", *udpPort)
 
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
@@ -388,7 +440,7 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				recvTimes.Cleanup(1 * time.Second)
+				recvTimes.Cleanup(30 * time.Second)
 			}
 		}
 	}()
@@ -439,6 +491,7 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 			_, err = conn.Write(packet)
 			if err != nil {
 				log.Printf("TCP write failed: %v", err)
+				invalidatePythonConn()
 				errChan <- err
 				return
 			}
