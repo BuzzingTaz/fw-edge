@@ -42,6 +42,11 @@ For real video frames instead of the synthetic one: extract JPEGs (`ffmpeg -i tr
 python3 scripts/analyze.py      # -> results/summary.csv and results/figures/*.pdf
 ```
 
+## Power-aware policies and MQTT (commits 192892f and 9b2c662)
+- Policies `12` (power-balanced), `13` (power-aware two-level DDQN) and `14` (power-aware two-level DQN). Models: `rl/meta_ddqn_power.json`, `rl/meta_dqn_power.json`.
+- `-transport mqtt` sends frames on `aset/node/<node>/frames` and results on `aset/results/<node>`. Start the broker with `bash scripts/10_broker.sh start` before `02_start_nodes.sh`. gRPC remains the default.
+- `scripts/11_transport_matrix.sh` crosses transport, policy, clients, and load. `scripts/12_power_char.sh` and `scripts/power_char.py` measure board power. `scripts/13_gpu_max.sh` saturates each TensorRT engine.
+
 ## What changed in the code (and why)
 - `cmd/scheduler/dqn_service.py`: missing `global EPSILON` caused every `/predict` to raise UnboundLocalError → HTTP 500. Added `--eval`.
 - `internal/scheduler/scheduler.go`: non-200 sidecar replies are now errors (the Go side used to decode `action=0` from the 500 body, so "DQN" pinned Node 1). New forced policies 3 (round-robin), 4 (pin last node), 5 (least in-flight). `DisableFailover` flag. `SetExploration`.

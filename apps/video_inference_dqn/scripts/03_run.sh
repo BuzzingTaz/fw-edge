@@ -4,6 +4,8 @@
 #   policy: -1=old DQN sidecar  -2=old DDQN sidecar  0/1/4 pin node1/2/3  2=greedy  3=round-robin
 #           5=least-in-flight  6=SED  7=SED+shed  8=per-frame DDQN  9=per-frame DQN
 #           10=two-level DDQN  11=two-level DQN (RL picks policy 0-3 every 500 ms)
+#           12=power-balanced (fixed)  13=power-aware two-level DDQN  14=power-aware two-level DQN
+#              (13/14 pick policy 0-4 every 500 ms and minimise the highest board power)
 #           (RL_MODEL=path overrides the model, RL_EPSILON=exploration for data collection)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -43,6 +45,11 @@ fi
 # Two-level RL (picks one of policies 0-3 every 500 ms): 10 = DDQN, 11 = DQN
 if [ "$POLICY" = "10" ]; then MODEL=${META_MODEL:-rl/meta_ddqn_policy.json}; RLFLAGS="-meta-model $MODEL"; SCHED_POLICY=10; fi
 if [ "$POLICY" = "11" ]; then MODEL=${META_MODEL:-rl/meta_dqn_policy.json};  RLFLAGS="-meta-model $MODEL"; SCHED_POLICY=10; fi
+# Power-aware (minimise the highest board power): 12 = power-balanced policy alone (the model file
+# only supplies the measured per-board power model), 13 = two-level DDQN, 14 = two-level DQN
+if [ "$POLICY" = "12" ]; then MODEL=${META_MODEL:-rl/meta_ddqn_power.json}; RLFLAGS="-meta-model $MODEL"; SCHED_POLICY=12; fi
+if [ "$POLICY" = "13" ]; then MODEL=${META_MODEL:-rl/meta_ddqn_power.json}; RLFLAGS="-meta-model $MODEL"; SCHED_POLICY=10; fi
+if [ "$POLICY" = "14" ]; then MODEL=${META_MODEL:-rl/meta_dqn_power.json};  RLFLAGS="-meta-model $MODEL"; SCHED_POLICY=10; fi
 ./scheduler_bin -policy "$SCHED_POLICY" $RLFLAGS -epsilon 0 -epsilon-min 0 \
   -max-inflight "${MAX_INFLIGHT:-32}" -node1-addr "$NODE1" -node2-addr "$NODE2" -node3-addr "$NODE3" "$@" > "$OUT/scheduler.log" 2>&1 &
 sleep 5

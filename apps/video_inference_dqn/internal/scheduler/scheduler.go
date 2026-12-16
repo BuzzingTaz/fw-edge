@@ -589,14 +589,14 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 	s.metricsMu.RUnlock()
 
 	var feats []float64
-	if (action >= PolicySED && action <= PolicyRL) || action == PolicyMetaRL || decisionLogEnabled() {
+	if (action >= PolicySED && action <= PolicyRL) || action == PolicyMetaRL || action == PolicyPowerBal || decisionLogEnabled() {
 		feats = s.rlFeatures()
 	}
 	frame.Feats = feats
 	statAction := action // what the dashboard's "Policy k" counters record
 
 	switch action {
-	case PolicySED, PolicySEDShed, PolicyRL:
+	case PolicySED, PolicySEDShed, PolicyRL, PolicyPowerBal:
 		pickedNode = s.selectByPolicy(action, feats)
 	case PolicyMetaRL:
 		sub := s.metaChoose(feats)
@@ -653,6 +653,7 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 			frame.Action = i
 		}
 	}
+	rlObserveDispatch(pickedNode) // per-node dispatch rate for the power model (all policies)
 	decisionDur := time.Since(startDecision).Seconds() * 1000.0
 	stageTS.SchedulerDecisionMs = time.Now().UnixMilli()
 

@@ -20,10 +20,11 @@ SLOS = [50, 100, 200]  # ms; change to your SLO choices
 STAGES = ["s1_client_to_sched_ms", "s2_sched_decision_ms", "s3_sched_to_compute_ms",
           "s4_compute_to_python_ms", "s5_python_decode_ms", "s6_yolo_inference_ms",
           "s7_python_to_compute_ms", "s8_compute_to_sched_ms", "s9_sched_to_frontend_ms"]
-POLICY_NAMES = {"0": "Pin N1", "1": "Pin N2", "4": "Pin N3", "2": "Greedy", "3": "Round-robin",
-                "5": "Least-loaded", "-1": "Old DQN", "-2": "Old DDQN",
-                "6": "SED", "7": "SED+skip", "8": "Per-frame DDQN (ours)", "9": "Per-frame DQN (ours)",
-                "10": "Two-level DDQN (ours)", "11": "Two-level DQN (ours)"}
+POLICY_NAMES = {"0": "Pin N1", "1": "Pin N2", "4": "Pin N3", "2": "Previous greedy", "3": "Round-robin",
+                "5": "Least-loaded", "-1": "Previous DQN", "-2": "Previous DDQN",
+                "6": "SED", "7": "SED+skip", "8": "New RL (DDQN)", "9": "New RL (DQN)",
+                "10": "New two-level RL (DDQN)", "11": "New two-level RL (DQN)",
+                "12": "Power-balanced", "13": "Power-aware RL (DDQN)", "14": "Power-aware RL (DQN)"}
 
 VDD = re.compile(r"VDD_IN (\d+)mW")
 GPUT = re.compile(r"gpu@([\d.]+)C", re.I)
@@ -95,6 +96,8 @@ def one_run(d):
             total_w += w
     win = (t1 - t0) if (t0 and t1) else None
     row["cluster_W"] = total_w if ok else None
+    _bw = [row.get(f"node{i}_W") for i in (1, 2, 3)]
+    row["max_board_W"] = max(_bw) if all(v is not None for v in _bw) else None
     row["J_per_frame"] = (total_w * win / len(lat)) if (ok and win and lat) else None
     # Scheduler CSV: stages (rows with traffic), decision overhead, frame split
     sm = os.path.join(d, "scheduler_metrics.csv")
@@ -174,10 +177,13 @@ def figures(runs):
         "2": dict(color="#8c8c8c", marker="x", ls="--", lw=1.3, z=3),   # greedy (old)
         "-1": dict(color="#4d4d4d", marker="X", ls=":", lw=1.5, z=3),   # old DQN
         "-2": dict(color="#4d4d4d", marker="*", ls=":", lw=1.5, z=3),
+        "12": dict(color="#2f9e44", marker="<", ls="-", lw=1.3, z=5),    # power-balanced
+        "13": dict(color="#3d2a99", marker="d", ls="-.", lw=2.4, z=14),  # power-aware DDQN
+        "14": dict(color="#c4501b", marker="h", ls="-.", lw=2.4, z=14),  # power-aware DQN
     }
     pol = [r for r in runs if r["kind"] == "pol" and r["streams"] != ""]
     if pol:
-        order = [p for p in ["-1", "2", "3", "5", "6", "7", "9", "8", "11", "10"] if any(r["policy"] == p for r in pol)]
+        order = [p for p in ["-1", "2", "3", "5", "6", "7", "9", "8", "11", "10", "12", "14", "13"] if any(r["policy"] == p for r in pol)]
         for metric, ylabel, fname, logy in [(f"slo{SLOS[1]}_pct", f"Frames within {SLOS[1]} ms (%)", "policy_slo", False),
                                             ("p95_ms", "p95 end-to-end latency (ms)", "policy_p95", True),
                                             ("J_per_frame", "Energy per delivered frame (J)", "policy_energy", False)]:

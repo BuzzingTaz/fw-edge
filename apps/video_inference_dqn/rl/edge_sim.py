@@ -28,9 +28,27 @@ RATE_NORM_FPS = 200.0
 INIT_SVC_MS = 20.0
 INIT_E2E_MS = 50.0
 
+# ---- power model (feature_version 2, power-aware models only) --------------
+# Board power = idle_w + dyn_mj/1000 * (frames/s dispatched to the board), measured
+# on Dec 16 (scripts/12_power_char.sh). The dispatch rate is an exponentially
+# decaying count with time constant PWR_TAU_MS, identical in rlpolicy.go.
+PWR_TAU_MS = 1000.0
+PWR_NORM_W = 3.0        # power feature = (predicted power - idle) / PWR_NORM_W
+IDLE_REF_W = 4.7        # reference idle for the max-power penalty
+DEFAULT_IDLE_W = 4.7
+DEFAULT_DYN_MJ = 50.0
 
-def feature_dim(n_nodes):
-    return n_nodes * FEATS_PER_NODE + 1
+
+def feature_dim(n_nodes, power=False):
+    return n_nodes * FEATS_PER_NODE + 1 + (n_nodes if power else 0)
+
+
+def node_idle_w(nd):
+    return float(nd.get("idle_w", DEFAULT_IDLE_W))
+
+
+def node_dyn_mj(nd):
+    return float(nd.get("dyn_mj", DEFAULT_DYN_MJ))
 
 
 DEFAULT_PROFILE = {
@@ -107,7 +125,8 @@ class Scenario:
 
 
 class EdgeSim:
-    def __init__(self, profile, scenario, rng=None):
+    def __init__(self, profile, scenario, rng=None, power_feats=False):
+        self.power_feats = power_feats
         self.p = profile
         self.sc = scenario
         self.n = len(profile["nodes"])
@@ -135,6 +154,9 @@ class EdgeSim:
         self.completed = []  # (decision_idx, e2e, dropped, energy_mj)
         self.decision_idx = 0
         self.shed = 0
+        self.disp_rate = [0.0] * n   # decaying dispatch count (frames/s), see PWR_TAU_MS
+        self.disp_t = [0.0] * n
+        self.dispatch_log = []       # (decision idx, node) for every dispatched frame
         # periodic streams with random phase
         per = 1000.0 / max(1e-6, self.sc.total_fps / self.sc.n_streams)
         for k in range(self.sc.n_streams):
@@ -159,7 +181,18 @@ class EdgeSim:
             stale = (now - self.last_result[i]) / STALE_NORM_MS if inf > 0 else 0.0
             f.append(min(max(stale, 0.0), 1.0))
         f.append(min(self.rate_ewma / RATE_NORM_FPS, 2.0))
+        if self.power_feats:
+            for i in range(self.n):
+                nd = self.p["nodes"][i]
+                f.append(min(max((self.pred_power(i) - node_idle_w(nd)) / PWR_NORM_W, 0.0), 2.0))
         return np.asarray(f, dtype=np.float32)
+
+    def rate_now(self, i):
+        return self.disp_rate[i] * math.exp(-(self.t - self.disp_t[i]) / PWR_TAU_MS)
+
+    def pred_power(self, i, extra_fps=0.0):
+        nd = self.p["nodes"][i]
+        return node_idle_w(nd) + node_dyn_mj(nd) / 1000.0 * (self.rate_now(i) + extra_fps)
 
     # ---------------------------------------------------------------- loop
     def next_decision(self):
@@ -217,6 +250,9 @@ class EdgeSim:
         if self.inflight[node] > self.max_if:
             self.completed.append((idx, None, True, 0.0))
             return
+        self.disp_rate[node] = self.rate_now(node) + 1000.0 / PWR_TAU_MS
+        self.disp_t[node] = self.t
+        self.dispatch_log.append((idx, node))
         fid = self.next_id
         self.next_id += 1
         self.frames[fid] = {"idx": idx, "node": node, "t0": self.t}
@@ -312,6 +348,20 @@ class SEDShed:
                + sim.p["nodes"][i]["pre_ms"] + sim.p["nodes"][i]["post_ms"] for i in range(sim.n)]
         best = int(np.argmin(est))
         return sim.n if est[best] > sim.slo else best
+
+
+class PowerBalanced:
+    """Among nodes expected to meet the SLO, the one whose predicted board power after
+    taking this frame is lowest; if none can meet the SLO, SED. Mirrors SubPowerBalanced in Go."""
+    name = "power_balanced"
+
+    def act(self, f, sim):
+        est = [(sim.inflight[i] + 1) * sim.svc_ewma[i]
+               + sim.p["nodes"][i]["pre_ms"] + sim.p["nodes"][i]["post_ms"] for i in range(sim.n)]
+        ok = [i for i in range(sim.n) if est[i] <= sim.slo]
+        if ok:
+            return min(ok, key=lambda i: sim.pred_power(i, 1000.0 / PWR_TAU_MS))
+        return int(np.argmin(est))
 
 
 class RandomPolicy:

@@ -20,12 +20,14 @@ import (
 
 	"github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/internal/scheduler"
 	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/gorilla/websocket"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -64,7 +66,83 @@ var (
 	frameStagesFlag  = flag.String("frame-stages", "frame_stages.csv", "Per-frame stage latency CSV (empty to disable)")
 	maxInFlightFlag  = flag.Int("max-inflight", 500, "Drop a frame at the scheduler if its chosen node already has this many in flight")
 	noFailoverFlag   = flag.Bool("no-failover", false, "Disable the in-flight>=60 failover to the greedy policy (pure baselines)")
+	transportFlag    = flag.String("transport", "grpc", "Scheduler-to-compute transport: grpc (direct streams) or mqtt (via broker)")
+	mqttBrokerFlag   = flag.String("mqtt-broker", "tcp://127.0.0.1:1884", "MQTT broker address (used with -transport mqtt)")
+	mqttQoSFlag      = flag.Int("mqtt-qos", 0, "MQTT QoS for frames and results (0 or 1)")
 )
+
+// MQTT transport: frames are published to aset/node/<node>/frames and each compute
+// node publishes its results to aset/results/<node>.
+var mqttClient mqtt.Client
+
+func mqttMode() bool { return *transportFlag == "mqtt" }
+
+// buildPacket converts a scheduled frame into the wire message sent to a compute node.
+func buildPacket(f *scheduler.Frame) *pb.RTPPacket {
+	// Mark compute receive time just before sending
+	f.StageTS.ComputeReceiveMs = time.Now().UnixMilli()
+	return &pb.RTPPacket{
+		Data:     f.Data,
+		FrameId:  f.FrameID,
+		StreamId: f.StreamID,
+		StageTs: &pb.StageTimestamps{
+			ClientCaptureMs:          f.StageTS.ClientCaptureMs,
+			SchedulerReceiveMs:       f.StageTS.SchedulerReceiveMs,
+			SchedulerDecisionMs:      f.StageTS.SchedulerDecisionMs,
+			ComputeReceiveMs:         f.StageTS.ComputeReceiveMs,
+			UdpSendMs:                f.StageTS.UDPSendMs,
+			PythonReceiveMs:          f.StageTS.PythonReceiveMs,
+			YoloInferenceStartMs:     f.StageTS.YOLOInferenceStartMs,
+			YoloInferenceEndMs:       f.StageTS.YOLOInferenceEndMs,
+			PythonGrpcSendMs:         f.StageTS.PythonGRPCSendMs,
+			ComputeReceiveResultMs:   f.StageTS.ComputeReceiveResultMs,
+			SchedulerReceiveResultMs: f.StageTS.SchedulerReceiveResultMs,
+			FrontendSendMs:           f.StageTS.FrontendSendMs,
+		},
+	}
+}
+
+// startMQTT connects to the broker and subscribes to results from all compute nodes.
+func startMQTT() {
+	opts := mqtt.NewClientOptions()
+	opts.AddBroker(*mqttBrokerFlag)
+	opts.SetClientID(fmt.Sprintf("aset-scheduler-%d", time.Now().UnixNano()))
+	opts.SetAutoReconnect(true)
+	opts.SetCleanSession(true)
+	opts.SetOrderMatters(false) // result handlers run concurrently
+	opts.SetOnConnectHandler(func(c mqtt.Client) {
+		t := c.Subscribe("aset/results/+", byte(*mqttQoSFlag), func(_ mqtt.Client, m mqtt.Message) {
+			parts := strings.Split(m.Topic(), "/")
+			nodeName := parts[len(parts)-1]
+			res := &pb.InferenceResult{}
+			if err := proto.Unmarshal(m.Payload(), res); err != nil {
+				slog.Error("MQTT: bad result payload", "topic", m.Topic(), "err", err)
+				return
+			}
+			if d := injectedDelay(nodeName); d > 0 {
+				go func() { time.Sleep(d); processInferenceResult(res, nodeName) }()
+				return
+			}
+			processInferenceResult(res, nodeName)
+		})
+		t.Wait()
+		if t.Error() != nil {
+			slog.Error("MQTT: subscribe failed", "err", t.Error())
+			return
+		}
+		slog.Info("MQTT: connected and subscribed to aset/results/+", "broker", *mqttBrokerFlag)
+	})
+	mqttClient = mqtt.NewClient(opts)
+	for {
+		t := mqttClient.Connect()
+		t.Wait()
+		if t.Error() == nil {
+			return
+		}
+		slog.Error("MQTT: broker not reachable, retrying", "broker", *mqttBrokerFlag, "err", t.Error())
+		time.Sleep(2 * time.Second)
+	}
+}
 
 type clientState struct {
 	userID    string
@@ -134,6 +212,9 @@ func calculateQoS(m scheduler.NodeMetrics) float64 {
 }
 
 func ensureNodeStreams() {
+	if mqttMode() {
+		return
+	}
 	streamsMu.Lock()
 	defer streamsMu.Unlock()
 
@@ -495,6 +576,13 @@ func main() {
 		globalScheduler.SetStreamOverrides(overrides)
 	}
 
+	if mqttMode() {
+		startMQTT()
+		slog.Info("Transport: MQTT", "broker", *mqttBrokerFlag, "qos", *mqttQoSFlag)
+	} else {
+		slog.Info("Transport: gRPC streams")
+	}
+
 	// Proactively connect to all compute nodes immediately at startup
 	ensureNodeStreams()
 
@@ -512,7 +600,7 @@ func main() {
 		slog.Error("Failed to open metrics CSV file", "err", err)
 	} else {
 		// Expanded CSV header with per-stage latency columns, GPU, CPU, and Memory metrics for 3 nodes
-		csvFile.WriteString("timestamp,cpu,memory,temperature,queue,latency,throughput,power,selected_policy,selected_node,qos,dqn_inference_ms,exploration_ms,exploitation_ms,scheduler_decision_ms,total_frames,dropped_frames,scheduler_queue_len,node1_frames,node2_frames,node3_frames,node1_throughput,node2_throughput,node3_throughput,avg_inference_latency,policy0_frames,policy1_frames,policy2_frames,policy3_frames,end_to_end_latency_ms,fps,scheduler_utilization,s1_client_to_sched_ms,s2_sched_decision_ms,s3_sched_to_compute_ms,s4_compute_to_python_ms,s5_python_decode_ms,s6_yolo_inference_ms,s7_python_to_compute_ms,s8_compute_to_sched_ms,s9_sched_to_frontend_ms,node1_gpu,node2_gpu,node3_gpu,node1_cpu,node2_cpu,node3_cpu,node1_memory,node2_memory,node3_memory\n")
+		csvFile.WriteString("timestamp,cpu,memory,temperature,queue,latency,throughput,power,selected_policy,selected_node,qos,dqn_inference_ms,exploration_ms,exploitation_ms,scheduler_decision_ms,total_frames,dropped_frames,scheduler_queue_len,node1_frames,node2_frames,node3_frames,node1_throughput,node2_throughput,node3_throughput,avg_inference_latency,policy0_frames,policy1_frames,policy2_frames,policy3_frames,end_to_end_latency_ms,fps,scheduler_utilization,s1_client_to_sched_ms,s2_sched_decision_ms,s3_sched_to_compute_ms,s4_compute_to_python_ms,s5_python_decode_ms,s6_yolo_inference_ms,s7_python_to_compute_ms,s8_compute_to_sched_ms,s9_sched_to_frontend_ms,node1_gpu,node2_gpu,node3_gpu,node1_cpu,node2_cpu,node3_cpu,node1_memory,node2_memory,node3_memory,policy4_frames,node1_pred_w,node2_pred_w,node3_pred_w\n")
 
 		go func() {
 			for logLine := range logChan {
@@ -526,6 +614,24 @@ func main() {
 	// Non-blocking dispatch with frame drop policy
 	globalScheduler.OnDispatch = func(node scheduler.Node, f *scheduler.Frame) {
 		globalScheduler.IncrementInFlight(string(node))
+
+		if mqttMode() {
+			data, err := proto.Marshal(buildPacket(f))
+			if err == nil {
+				t := mqttClient.Publish("aset/node/"+string(node)+"/frames", byte(*mqttQoSFlag), false, data)
+				if !t.WaitTimeout(5 * time.Second) {
+					err = fmt.Errorf("publish timeout")
+				} else {
+					err = t.Error()
+				}
+			}
+			if err != nil {
+				slog.Error("MQTT: failed to publish frame, dropping", "node", string(node), "frame_id", f.FrameID, "err", err)
+				globalScheduler.DecrementInFlight(string(node))
+				globalScheduler.IncrementDroppedFrames()
+			}
+			return
+		}
 
 		// Non-blocking send with safety timeout
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -551,30 +657,7 @@ func main() {
 			}
 
 			// Send with frame metadata and per-stage timestamps
-			pkt := &pb.RTPPacket{
-				Data:     f.Data,
-				FrameId:  f.FrameID,
-				StreamId: f.StreamID,
-			}
-
-			// Mark compute receive time just before sending
-			f.StageTS.ComputeReceiveMs = time.Now().UnixMilli()
-
-			// Convert stage timestamps
-			pkt.StageTs = &pb.StageTimestamps{
-				ClientCaptureMs:          f.StageTS.ClientCaptureMs,
-				SchedulerReceiveMs:       f.StageTS.SchedulerReceiveMs,
-				SchedulerDecisionMs:      f.StageTS.SchedulerDecisionMs,
-				ComputeReceiveMs:         f.StageTS.ComputeReceiveMs,
-				UdpSendMs:                f.StageTS.UDPSendMs,
-				PythonReceiveMs:          f.StageTS.PythonReceiveMs,
-				YoloInferenceStartMs:     f.StageTS.YOLOInferenceStartMs,
-				YoloInferenceEndMs:       f.StageTS.YOLOInferenceEndMs,
-				PythonGrpcSendMs:         f.StageTS.PythonGRPCSendMs,
-				ComputeReceiveResultMs:   f.StageTS.ComputeReceiveResultMs,
-				SchedulerReceiveResultMs: f.StageTS.SchedulerReceiveResultMs,
-				FrontendSendMs:           f.StageTS.FrontendSendMs,
-			}
+			pkt := buildPacket(f)
 
 			err := stream.Send(pkt)
 			if err == nil {
@@ -612,7 +695,7 @@ func main() {
 				if err != nil {
 					// Check if gRPC stream is active for this node
 					streamsMu.RLock()
-					streamActive := (activeStreams[node] != nil)
+					streamActive := (activeStreams[node] != nil) || (mqttMode() && mqttClient != nil && mqttClient.IsConnected())
 					streamsMu.RUnlock()
 
 					if streamActive {
@@ -677,6 +760,8 @@ func main() {
 			p1 := globalScheduler.PolicyFrames[1]
 			p2 := globalScheduler.PolicyFrames[2]
 			p3 := globalScheduler.PolicyFrames[3]
+			p4 := globalScheduler.PolicyFrames[4]
+			predW := globalScheduler.PredictedPower()
 			dqnDur := globalScheduler.DqnInferenceTime
 			decDur := globalScheduler.DecisionTime
 			exploreDur := globalScheduler.ExplorationTime
@@ -756,7 +841,7 @@ func main() {
 				"e2e_ms", fmt.Sprintf("%.1f", avgStages.TotalEndToEnd),
 			)
 
-			logLine := fmt.Sprintf("%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%s,%.4f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+			logLine := fmt.Sprintf("%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%s,%.4f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.3f,%.3f,%.3f\n",
 				ts, m.CPU, m.Memory, m.Temperature, m.Queue, m.Latency, m.Throughput, m.Power,
 				selPol, selNode, qos, dqnDur, exploreDur, exploitDur, decDur,
 				total, dropped, queueLen, n1, n2, n3,
@@ -774,6 +859,7 @@ func main() {
 				m1.GPU, m2.GPU, m3.GPU,
 				m1.CPU, m2.CPU, m3.CPU,
 				m1.Memory, m2.Memory, m3.Memory,
+				p4, predW["node1"], predW["node2"], predW["node3"],
 			)
 
 			select {

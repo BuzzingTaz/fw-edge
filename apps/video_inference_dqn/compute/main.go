@@ -21,14 +21,19 @@ import (
 	"time"
 
 	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
+	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
 	port        = flag.Int("port", 9997, "The server port")
 	udpPort     = flag.Int("udp-port", 5000, "The UDP port to dial")
 	trackerPort = flag.Int("tracker-port", 5005, "The gRPC tracker server port")
+	mqttBroker  = flag.String("mqtt-broker", "", "MQTT broker address, e.g. tcp://10.42.1.102:1884 (empty = gRPC only)")
+	nodeID      = flag.String("node-id", "", "Node name used in MQTT topics: node1, node2 or node3")
+	mqttQoS     = flag.Int("mqtt-qos", 0, "MQTT QoS for frames and results (0 or 1)")
 )
 
 // --- Per-stream result routing --------------------------------------
@@ -414,6 +419,16 @@ type computeStreamServer struct {
 
 func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPacket, pb.InferenceResult]) error {
 	log.Println("========== StreamVideo ENTERED ==========")
+	return runSession(stream.Context(),
+		func(context.Context) (*pb.RTPPacket, error) { return stream.Recv() },
+		stream.Send)
+}
+
+// runSession forwards frames from recv to the Python worker and sends each result
+// back with send. Used by both the gRPC stream and the MQTT subscription.
+func runSession(parent context.Context,
+	recv func(context.Context) (*pb.RTPPacket, error),
+	send func(*pb.InferenceResult) error) error {
 
 	// Use persistent connection to Python TCP server
 	conn, err := getPythonConn()
@@ -422,7 +437,7 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 		return fmt.Errorf("python not available: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(stream.Context())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	errChan := make(chan error, 2)
@@ -458,7 +473,7 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 			default:
 			}
 
-			frame, err := stream.Recv()
+			frame, err := recv(ctx)
 			if err == io.EOF {
 				log.Println("Scheduler closed stream")
 				errChan <- nil
@@ -572,7 +587,7 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 				returnStageTS.ComputeReceiveResultMs = computeRecvResultMs
 
 				// Build result with per-stage timestamps propagated back
-				err := stream.Send(&pb.InferenceResult{
+				err := send(&pb.InferenceResult{
 					Timestamp:          uint64(time.Now().UnixMilli()),
 					ProcessingStatus:   0,
 					Detections:         res.boxes,
@@ -615,6 +630,72 @@ func (*computeStreamServer) StreamVideo(stream grpc.BidiStreamingServer[pb.RTPPa
 	wg.Wait()
 	log.Printf("Stream %s closed cleanly", streamID)
 	return err
+}
+
+// startMQTT subscribes to this node's frame topic and publishes results, using the
+// same session logic as the gRPC path. Runs alongside the gRPC server.
+func startMQTT() {
+	frameTopic := fmt.Sprintf("aset/node/%s/frames", *nodeID)
+	resultTopic := fmt.Sprintf("aset/results/%s", *nodeID)
+	frames := make(chan *pb.RTPPacket, 256)
+
+	opts := mqtt.NewClientOptions()
+	opts.AddBroker(*mqttBroker)
+	opts.SetClientID(fmt.Sprintf("aset-compute-%s-%d", *nodeID, time.Now().UnixNano()))
+	opts.SetAutoReconnect(true)
+	opts.SetCleanSession(true)
+	opts.SetOrderMatters(false)
+	opts.SetOnConnectHandler(func(c mqtt.Client) {
+		t := c.Subscribe(frameTopic, byte(*mqttQoS), func(_ mqtt.Client, m mqtt.Message) {
+			pkt := &pb.RTPPacket{}
+			if err := proto.Unmarshal(m.Payload(), pkt); err != nil {
+				log.Printf("MQTT: bad frame payload: %v", err)
+				return
+			}
+			frames <- pkt
+		})
+		t.Wait()
+		if t.Error() != nil {
+			log.Printf("MQTT: subscribe to %s failed: %v", frameTopic, t.Error())
+			return
+		}
+		log.Printf("MQTT: subscribed to %s, publishing results to %s", frameTopic, resultTopic)
+	})
+	client := mqtt.NewClient(opts)
+	for {
+		t := client.Connect()
+		t.Wait()
+		if t.Error() == nil {
+			break
+		}
+		log.Printf("MQTT: broker %s not reachable (%v), retrying", *mqttBroker, t.Error())
+		time.Sleep(2 * time.Second)
+	}
+
+	recv := func(ctx context.Context) (*pb.RTPPacket, error) {
+		select {
+		case p := <-frames:
+			return p, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	send := func(r *pb.InferenceResult) error {
+		data, err := proto.Marshal(r)
+		if err != nil {
+			return err
+		}
+		t := client.Publish(resultTopic, byte(*mqttQoS), false, data)
+		if !t.WaitTimeout(5 * time.Second) {
+			return fmt.Errorf("publish timeout")
+		}
+		return t.Error()
+	}
+	for {
+		err := runSession(context.Background(), recv, send)
+		log.Printf("MQTT session ended (%v), restarting", err)
+		time.Sleep(time.Second)
+	}
 }
 
 func startComputeGRPCServer() {
@@ -662,6 +743,12 @@ func main() {
 
 	go startComputeGRPCServer()
 	go startSchedulerGRPCServer()
+	if *mqttBroker != "" {
+		if *nodeID == "" {
+			log.Fatalf("-node-id is required with -mqtt-broker")
+		}
+		go startMQTT()
+	}
 	go startMetricsServer(*port)
 
 	select {}

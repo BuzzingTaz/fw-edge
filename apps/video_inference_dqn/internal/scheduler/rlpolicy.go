@@ -23,18 +23,26 @@ const ShedNode = "__shed__"
 
 // Forced policy numbers handled here.
 const (
-	PolicySED     = 6
-	PolicySEDShed = 7
-	PolicyRL      = 8
-	PolicyMetaRL  = 10 // two-level: RL picks one of the sub-policies below every interval
+	PolicySED      = 6
+	PolicySEDShed  = 7
+	PolicyRL       = 8
+	PolicyMetaRL   = 10 // two-level: RL picks one of the sub-policies below every interval
+	PolicyPowerBal = 12 // fixed baseline: always the power-balanced sub-policy
 )
 
 // Sub-policies the two-level agent chooses between (index = dashboard "Policy k").
 const (
-	SubLeastLoaded = 0
-	SubSED         = 1
-	SubSEDShed     = 2
-	SubEnergyFirst = 3
+	SubLeastLoaded   = 0
+	SubSED           = 1
+	SubSEDShed       = 2
+	SubEnergyFirst   = 3
+	SubPowerBalanced = 4 // power-aware models only: lowest predicted board power among nodes meeting the SLO
+)
+
+// Power model defaults (overridden by idle_w / dyn_mj in the model JSON). Mirrors rl/edge_sim.py.
+const (
+	defaultIdleW = 4.7
+	defaultDynMJ = 50.0
 )
 
 type rlConstants struct {
@@ -46,6 +54,8 @@ type rlConstants struct {
 	RateNormFPS  float64 `json:"rate_norm_fps"`
 	InitSvcMs    float64 `json:"init_svc_ms"`
 	InitE2EMs    float64 `json:"init_e2e_ms"`
+	PwrTauMs     float64 `json:"pwr_tau_ms"` // power-aware models (feature_version 2)
+	PwrNormW     float64 `json:"pwr_norm_w"`
 }
 
 type rlLayer struct {
@@ -59,6 +69,8 @@ type rlNodeInfo struct {
 	DecodeMs float64 `json:"decode_ms"` // added to observed YOLO time = service time used in the simulator
 	PreMs    float64 `json:"pre_ms"`
 	PostMs   float64 `json:"post_ms"`
+	IdleW    float64 `json:"idle_w"` // measured board idle power (W)
+	DynMJ    float64 `json:"dyn_mj"` // measured dynamic energy per frame (mJ)
 }
 
 // RLModel is the JSON exported by rl/train_dqn.py.
@@ -70,6 +82,7 @@ type RLModel struct {
 	NNodes       int          `json:"n_nodes"`
 	NActions     int          `json:"n_actions"`
 	FeatsPerNode int          `json:"feats_per_node"`
+	PowerFeats   bool         `json:"power_feats"` // feature_version 2: + one predicted-power feature per node
 	SLOMs        float64      `json:"slo_ms"`
 	Constants    rlConstants  `json:"constants"`
 	Layers       []rlLayer    `json:"layers"`
@@ -80,12 +93,14 @@ type rlNodeStats struct {
 	svcEWMA    float64
 	e2eEWMA    float64
 	lastResult time.Time
+	dispRate   float64   // decaying dispatch count (frames/s), time constant pwrTauMs
+	dispT      time.Time // time of the last dispatch to this node
 }
 
 var (
 	rlMu          sync.Mutex
 	rlModel       *RLModel
-	rlConst       = rlConstants{0.1, 0.02, 32, 50, 1000, 200, 20, 50}
+	rlConst       = rlConstants{0.1, 0.02, 32, 50, 1000, 200, 20, 50, 1000, 3}
 	rlSLO         = 100.0
 	rlNodeOffsets = map[string]rlNodeInfo{}
 	rlStats       = map[string]*rlNodeStats{}
@@ -93,6 +108,9 @@ var (
 	rlLastArrival time.Time
 	rlEpsilon     float64
 	rlRand        = rand.New(rand.NewSource(time.Now().UnixNano()))
+
+	pwrTauMs = 1000.0
+	pwrNormW = 3.0
 
 	metaModel  *RLModel
 	metaCur    = SubSED
@@ -115,8 +133,12 @@ func (s *Scheduler) parseModel(path string) (*RLModel, error) {
 	if m.NNodes != len(s.nodes) {
 		return nil, fmt.Errorf("model trained for %d nodes, scheduler has %d", m.NNodes, len(s.nodes))
 	}
-	if m.FeatsPerNode != 5 || len(m.Layers) == 0 || len(m.Layers[0].W) != m.NNodes*5+1 {
-		return nil, fmt.Errorf("model feature layout does not match this scheduler (feature_version 1)")
+	want := m.NNodes*5 + 1
+	if m.PowerFeats {
+		want += m.NNodes
+	}
+	if m.FeatsPerNode != 5 || len(m.Layers) == 0 || len(m.Layers[0].W) != want {
+		return nil, fmt.Errorf("model feature layout does not match this scheduler (feature_version 1 or 2)")
 	}
 	if m.NActions == 0 {
 		m.NActions = len(m.Layers[len(m.Layers)-1].B)
@@ -130,8 +152,8 @@ func (s *Scheduler) LoadMetaModel(path string) error {
 	if err != nil {
 		return err
 	}
-	if m.Type != "meta" || m.NActions != 4 {
-		return fmt.Errorf("%s is not a two-level model with 4 sub-policies", path)
+	if m.Type != "meta" || !(m.NActions == 4 || (m.NActions == 5 && m.PowerFeats)) {
+		return fmt.Errorf("%s is not a two-level model with 4 sub-policies (or 5 for a power-aware model)", path)
 	}
 	rlMu.Lock()
 	defer rlMu.Unlock()
@@ -142,6 +164,12 @@ func (s *Scheduler) LoadMetaModel(path string) error {
 	}
 	if m.IntervalMs > 0 {
 		metaPeriod = time.Duration(m.IntervalMs * float64(time.Millisecond))
+	}
+	if m.Constants.PwrTauMs > 0 {
+		pwrTauMs = m.Constants.PwrTauMs
+	}
+	if m.Constants.PwrNormW > 0 {
+		pwrNormW = m.Constants.PwrNormW
 	}
 	for _, n := range m.Nodes {
 		rlNodeOffsets[n.Name] = n
@@ -158,7 +186,11 @@ func (s *Scheduler) metaChoose(feats []float64) int {
 	}
 	now := time.Now()
 	if now.After(metaNext) {
-		q := rlForward(metaModel, feats)
+		x := feats
+		if metaModel.PowerFeats {
+			x = append(append([]float64{}, feats...), s.powerFeaturesLocked(now)...)
+		}
+		q := rlForward(metaModel, x)
 		best := 0
 		for j := range q {
 			if q[j] > q[best] {
@@ -185,6 +217,29 @@ func (s *Scheduler) runSubPolicy(k int) string {
 		return best
 	case SubSEDShed:
 		return s.selectByPolicy(PolicySEDShed, nil)
+	case SubPowerBalanced:
+		now := time.Now()
+		rlMu.Lock()
+		slo := rlSLO
+		pick, pickP := "", 0.0
+		for _, node := range s.nodes {
+			st := rlStatsFor(node)
+			off := rlNodeOffsets[node]
+			d := float64(s.GetInFlight(node)+1)*st.svcEWMA + off.PreMs + off.PostMs
+			if d > slo {
+				continue
+			}
+			p := rlPredPowerLocked(node, now, 1000.0/pwrTauMs)
+			if pick == "" || p < pickP {
+				pick, pickP = node, p
+			}
+		}
+		rlMu.Unlock()
+		if pick != "" {
+			return pick
+		}
+		n, _ := s.pickSED()
+		return n
 	case SubEnergyFirst:
 		rlMu.Lock()
 		slo := rlSLO
@@ -299,6 +354,68 @@ func rlObserveResult(node string, yoloMs, e2eMs float64) {
 	rlMu.Unlock()
 }
 
+// rlObserveDispatch updates a node's decaying dispatch count (call once per dispatched frame).
+// Identical to EdgeSim.apply / rate_now in rl/edge_sim.py.
+func rlObserveDispatch(node string) {
+	rlMu.Lock()
+	st := rlStatsFor(node)
+	now := time.Now()
+	st.dispRate = rlRateNowLocked(st, now) + 1000.0/pwrTauMs
+	st.dispT = now
+	rlMu.Unlock()
+}
+
+func rlRateNowLocked(st *rlNodeStats, now time.Time) float64 {
+	if st.dispT.IsZero() {
+		return 0
+	}
+	dt := float64(now.Sub(st.dispT).Microseconds()) / 1000.0
+	return st.dispRate * math.Exp(-dt/pwrTauMs)
+}
+
+func nodeIdleW(node string) float64 {
+	if v := rlNodeOffsets[node].IdleW; v > 0 {
+		return v
+	}
+	return defaultIdleW
+}
+
+func nodeDynMJ(node string) float64 {
+	if v := rlNodeOffsets[node].DynMJ; v > 0 {
+		return v
+	}
+	return defaultDynMJ
+}
+
+// rlPredPowerLocked: predicted board power (W) = idle + dyn_mJ/1000 * (dispatch rate + extra fps).
+func rlPredPowerLocked(node string, now time.Time, extraFPS float64) float64 {
+	st := rlStatsFor(node)
+	return nodeIdleW(node) + nodeDynMJ(node)/1000.0*(rlRateNowLocked(st, now)+extraFPS)
+}
+
+// PredictedPower returns each node's predicted board power (W), for logging.
+func (s *Scheduler) PredictedPower() map[string]float64 {
+	rlMu.Lock()
+	defer rlMu.Unlock()
+	now := time.Now()
+	out := make(map[string]float64, len(s.nodes))
+	for _, n := range s.nodes {
+		out[n] = rlPredPowerLocked(n, now, 0)
+	}
+	return out
+}
+
+// powerFeaturesLocked: one feature per node, (predicted power - idle) / pwrNormW, capped at 2.
+// Caller holds rlMu. Identical to the power part of EdgeSim.features.
+func (s *Scheduler) powerFeaturesLocked(now time.Time) []float64 {
+	f := make([]float64, 0, len(s.nodes))
+	for _, node := range s.nodes {
+		v := (rlPredPowerLocked(node, now, 0) - nodeIdleW(node)) / pwrNormW
+		f = append(f, math.Min(math.Max(v, 0), 2.0))
+	}
+	return f
+}
+
 // rlFeatures builds the feature vector (identical to EdgeSim.features).
 func (s *Scheduler) rlFeatures() []float64 {
 	f := make([]float64, 0, len(s.nodes)*5+1)
@@ -370,6 +487,8 @@ func (s *Scheduler) selectByPolicy(policy int, feats []float64) string {
 	case PolicySED:
 		n, _ := s.pickSED()
 		return n
+	case PolicyPowerBal:
+		return s.runSubPolicy(SubPowerBalanced)
 	case PolicySEDShed:
 		n, d := s.pickSED()
 		rlMu.Lock()

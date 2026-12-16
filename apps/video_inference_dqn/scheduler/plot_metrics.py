@@ -88,8 +88,10 @@ def create_dashboard(df, output_path):
 
     # 7. Policy Selection Distribution (Categorical Bar Chart)
     ax = axes[2, 0]
-    policy_cols = ['policy0_frames', 'policy1_frames', 'policy2_frames', 'policy3_frames']
+    policy_cols = ['policy0_frames', 'policy1_frames', 'policy2_frames', 'policy3_frames', 'policy4_frames']
     policy_cols = [c for c in policy_cols if c in df.columns and not df[c].isna().all()]
+    if 'policy4_frames' in policy_cols and not (pd.to_numeric(df['policy4_frames'], errors='coerce').fillna(0) > 0).any():
+        policy_cols.remove('policy4_frames')  # only power-aware runs use sub-policy 4
     title = 'Policy Selection Distribution'
     if policy_cols and df[policy_cols].iloc[-1].sum() > 0:
         policies = df[policy_cols].iloc[-1]
@@ -104,12 +106,12 @@ def create_dashboard(df, output_path):
             _m = _json.load(open('model.json')) if os.path.exists('model.json') else {}
             if _m.get('type') == 'meta':
                 pretty = {'least_loaded': 'LeastLd', 'sed': 'SED', 'sed_shed': 'SED+skip',
-                          'energy_first': 'Energy'}
+                          'energy_first': 'Energy', 'power_balanced': 'PowerBal'}
                 labels = ['P%d %s' % (i, pretty.get(n, n)) for i, n in enumerate(_m['sub_policies'])][:len(labels)]
                 title = 'Two-level RL: policy chosen (frames)'
         except Exception:
             pass
-        colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
+        colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd']
         ax.bar(labels, policies.values, color=colors[:len(labels)], edgecolor='lightgray', width=0.8)
     else:
         # Per-frame policies (SED / RL, -policy 6-8) pick a node per frame, not a sub-policy:

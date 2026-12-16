@@ -43,3 +43,8 @@ go.work
 results/
 rt_data/
 
+*.log
+eval_*.log
+scheduler_metrics.csv
+*.zip
+.env

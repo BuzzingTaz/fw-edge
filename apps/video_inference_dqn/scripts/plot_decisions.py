@@ -77,7 +77,8 @@ def main():
     if meta:
         names, sel = meta
         a4 = axs[3]
-        pretty = {"least_loaded": "Least-loaded", "sed": "SED", "sed_shed": "SED+skip", "energy_first": "Energy-first"}
+        pretty = {"least_loaded": "Least-loaded", "sed": "SED", "sed_shed": "SED+skip", "energy_first": "Energy-first",
+                  "power_balanced": "Power-balanced"}
         a4.step(range(len(sel)), sel, where="post", color="#6a4ce2", lw=1.5)
         a4.set_yticks(range(len(names)))
         a4.set_yticklabels([f"P{i} {pretty.get(n, n)}" for i, n in enumerate(names)], fontsize=8)
@@ -88,9 +89,12 @@ def main():
 
     run = os.path.basename(os.getcwd())
     if run.startswith("dyn_"):
+        # events fire 45 s after 05_dynamic.sh starts; the first frame goes out ~8 s later
+        wins = [(37, 67), (97, 127)] if "_burst_" in run else [(37, 97)]
         for ax in axs:
-            ax.axvspan(45, 105, color="#000000", alpha=0.07, lw=0)
-        fig.suptitle(f"{run}   (shaded: event active, 45-105 s)", fontsize=10)
+            for a, b in wins:
+                ax.axvspan(a, b, color="#000000", alpha=0.07, lw=0)
+        fig.suptitle(f"{run}   (shaded: event active)", fontsize=10)
     else:
         fig.suptitle(run, fontsize=10)
     for ax in axs:

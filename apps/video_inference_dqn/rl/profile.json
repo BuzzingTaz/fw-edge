@@ -9,7 +9,9 @@
       "decode_ms": 0.0,
       "pre_ms": 2.5,
       "post_ms": 1.0,
-      "energy_mj": 42.2
+      "energy_mj": 42.2,
+      "idle_w": 4.66,
+      "dyn_mj": 51.3
     },
     {
       "name": "node2",
@@ -18,7 +20,9 @@
       "decode_ms": 0.0,
       "pre_ms": 2.5,
       "post_ms": 2.5,
-      "energy_mj": 38.0
+      "energy_mj": 38.0,
+      "idle_w": 4.74,
+      "dyn_mj": 44.2
     },
     {
       "name": "node3",
@@ -27,7 +31,9 @@
       "decode_ms": 0.0,
       "pre_ms": 5.0,
       "post_ms": 2.5,
-      "energy_mj": 41.1
+      "energy_mj": 41.1,
+      "idle_w": 4.64,
+      "dyn_mj": 51.6
     }
   ],
   "idle_w_per_node": 4.75,
@@ -38,5 +44,6 @@
     "results/calib_p1_50fps",
     "results/calib_p4_30fps",
     "results/calib_p4_50fps"
-  ]
+  ],
+  "power_source": "scripts/12_power_char.sh, Dec 16 2026: idle with services running, slope of power vs FPS"
 }
