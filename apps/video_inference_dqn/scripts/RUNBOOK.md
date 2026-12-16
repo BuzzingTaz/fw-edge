@@ -10,10 +10,23 @@ ssh-copy-id <user>@10.237.19.101 ; ssh-copy-id <user>@10.237.19.103
 echo "$USER ALL=(root) NOPASSWD: /usr/sbin/nvpmodel, /usr/sbin/tc" | sudo tee /etc/sudoers.d/bench
 ```
 
-## 1. Bring-up (today)
+## 1. Bring-up
+
+C2 path (edge actor on each board, one compute container per board):
+
+```bash
+docker compose -f compose.engine.yaml up -d          # on the controller, once
+bash scripts/01_sync_and_build.sh                    # TensorRT engine on each board; rsyncs this repo
+bash scripts/02_start_nodes.sh start                 # actors, then POST /api/v1/deploy placement=each
+bash scripts/03_run.sh smoke_greedy 2 8 60
+```
+
+`02_start_nodes.sh native` is the bare-metal `compute_bin` path. `03_run.sh` still starts `scheduler_bin` on this board and reads compute addresses from the engine when `ENGINE_URL` answers.
+
+## 1b. Previous bare-metal bring-up
 ```bash
 bash scripts/00_check_node.sh                 # also run it on both peers; save the output for the paper's testbed table
-rm -f yolo11n.engine                          # only if nvidia2's engine was copied from another board
+rm -f yolo11n.engine                          # only if nvidia1's engine was copied from another board
 bash scripts/01_sync_and_build.sh             # builds the Go binaries once, syncs, builds an FP16 engine on each board
 bash scripts/02_start_nodes.sh                # starts YOLO + compute on all 3; check every "metrics:" line is non-empty
 bash scripts/03_run.sh smoke_greedy 2 8 60    # 8 streams x 30 FPS, greedy policy

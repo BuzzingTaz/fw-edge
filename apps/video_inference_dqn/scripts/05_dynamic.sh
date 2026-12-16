@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Dynamic scenarios on node2 (= nvidia1, the fast MAXN_SUPER board):
-#   capdrop : nvidia1's GPU clock is capped at ~40% of its maximum at t=45 s, restored at t=105 s
+# Dynamic scenarios on node2 (nvidia2@10.42.1.102):
+#   capdrop : nvidia2's GPU clock is capped at ~40% of its maximum at t=45 s, restored at t=105 s
 #             (live via devfreq; nvpmodel needs a reboot on these boards, so it can't be used mid-run)
-#   netem   : +35 ms on every result returning from nvidia1 (node2), t=45..105 s
+#   netem   : +35 ms on every result returning from nvidia2 (node2), t=45..105 s
 #             (emulated in the scheduler; the Jetson kernel has no netem module)
 #   burst   : extra streams (double the base load) during t=45..75 s and t=105..135 s
-# Needs passwordless sudo for tee (GPU clock cap) and tc on nvidia1:
+# Needs passwordless sudo for tee (GPU clock cap) and tc on nvidia2:
 #   echo "$USER ALL=(root) NOPASSWD: /usr/sbin/nvpmodel, /usr/sbin/tc, /usr/bin/tee" | sudo tee /etc/sudoers.d/bench
 #
 # Usage: bash scripts/05_dynamic.sh <capdrop|netem|burst> <policy> <streams> <fps_per_stream> <tag>
@@ -13,7 +13,7 @@
 cd "$(dirname "$0")/.."
 source scripts/cluster.env
 SC=$1; POL=$2; N=$3; FPS=$4; TAG=$5
-P=${PEERS[0]}                      # nvidia1@10.42.1.101
+P=${PEERS[0]}                      # nvidia2@10.42.1.102
 PIP=${P#*@}
 CAP_FRAC=${CAP_FRAC:-0.4}          # GPU max clock during the slowdown, as a fraction of its normal max
 
@@ -42,8 +42,8 @@ case $SC in
     bash scripts/03_run.sh "$LABEL" "$POL" "$N" 150 "$FPS" $EXTRA
     ssh "$P" "bash -s restore" <<< "$GPU_CAP" > /dev/null 2>&1 ;;
   netem)
-    # nvidia1's kernel has no netem module, so the delay is emulated in the scheduler:
-    # results from node2 (nvidia1) are held for DELAY_MS before being processed.
+    # nvidia2's kernel has no netem module, so the delay is emulated in the scheduler:
+    # results from node2 (nvidia2) are held for DELAY_MS before being processed.
     DELAY_MS=${DELAY_MS:-35}
     rm -f /tmp/aset_delay_node2_ms
     ( sleep 45;  echo "$DELAY_MS" > /tmp/aset_delay_node2_ms; echo "delay node2 +${DELAY_MS} ms"

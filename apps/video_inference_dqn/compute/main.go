@@ -21,7 +21,9 @@ import (
 	"time"
 
 	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
+	epb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
+	"github.com/nats-io/nats.go"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/proto"
@@ -738,11 +740,71 @@ func startSchedulerGRPCServer() {
 	}
 }
 
+// registerWithEngine tells the central engine which host:port this compute
+// process is listening on. The experiment script reads that list back and
+// passes it to the scheduler. No-op when CENTRAL_NATS_URL is unset.
+func registerWithEngine() {
+	natsURL := os.Getenv("CENTRAL_NATS_URL")
+	if natsURL == "" {
+		return
+	}
+	advertise := os.Getenv("ADVERTISE_ADDR")
+	if advertise == "" {
+		log.Printf("CENTRAL_NATS_URL is set but ADVERTISE_ADDR is empty; compute will not register")
+		return
+	}
+	appID := os.Getenv("APP_ID")
+	if appID == "" {
+		appID = "video_inference_dqn"
+	}
+	componentID := os.Getenv("COMPONENT_ID")
+	if componentID == "" {
+		componentID = "compute"
+	}
+	id := os.Getenv("NODE_ID")
+	if id == "" {
+		id, _ = os.Hostname()
+	}
+	endpoint := fmt.Sprintf("%s:%d", advertise, *port)
+
+	for {
+		nc, err := nats.Connect(natsURL)
+		if err != nil {
+			log.Printf("engine registration: nats connect: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		req := &epb.AppRegistrationRequest{
+			AppId:       appID,
+			ComponentId: componentID,
+			NodeId:      id,
+			Endpoint:    endpoint,
+		}
+		data, _ := proto.Marshal(req)
+		msg, err := nc.Request("c2.engine.app_register", data, 2*time.Second)
+		nc.Close()
+		if err != nil {
+			log.Printf("engine registration: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		var resp epb.AppRegistrationResponse
+		if err := proto.Unmarshal(msg.Data, &resp); err != nil || !resp.Success {
+			log.Printf("engine registration rejected: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		log.Printf("registered with engine as %s at %s", id, endpoint)
+		return
+	}
+}
+
 func main() {
 	flag.Parse()
 
 	go startComputeGRPCServer()
 	go startSchedulerGRPCServer()
+	go registerWithEngine()
 	if *mqttBroker != "" {
 		if *nodeID == "" {
 			log.Fatalf("-node-id is required with -mqtt-broker")

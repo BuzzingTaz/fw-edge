@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Core sweeps. Run on nvidia2. Each run ~100 s + restart overhead.
+# Core sweeps. Run on nvidia1 (node1). Each run ~100 s + restart overhead.
 # Usage: bash scripts/04_sweeps.sh <char|policy|thermal> [tag]
 cd "$(dirname "$0")/.."
 WHAT=$1; TAG=${2:-$(date +%m%d_%H%M)}

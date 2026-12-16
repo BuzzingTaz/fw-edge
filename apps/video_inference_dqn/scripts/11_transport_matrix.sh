@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gRPC vs MQTT x schedulers x number of clients x total load. Run on nvidia2 with the
+# gRPC vs MQTT x schedulers x number of clients x total load. Run on nvidia1 (node1) with the
 # broker (scripts/10_broker.sh start) and the compute nodes (scripts/02_start_nodes.sh start) up.
 # Usage: bash scripts/11_transport_matrix.sh [reps=1]
 # Labels: tx_<transport>_c<clients>_p<policy>_n<total FPS>_r<rep>; runs with a summary.json are skipped.

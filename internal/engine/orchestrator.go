@@ -13,18 +13,29 @@ import (
 )
 
 type NodeState struct {
-	NodeID       string
-	Hostname     string
-	LastSeen     time.Time
-	ActiveApps   []string
-	Metrics      *pb.ResourceMetrics
+	NodeID        string
+	Hostname      string
+	Role          string
+	AdvertiseAddr string
+	LastSeen      time.Time
+	ActiveApps    []string
+	Metrics       *pb.ResourceMetrics
+}
+
+// ComponentEndpoint is one running app component and the address peers dial.
+type ComponentEndpoint struct {
+	AppID       string `json:"app_id"`
+	ComponentID string `json:"component_id"`
+	NodeID      string `json:"node_id"`
+	Endpoint    string `json:"endpoint"`
 }
 
 type Orchestrator struct {
-	mu    sync.RWMutex
-	nodes map[string]*NodeState
-	apps  map[string][]string // AppID -> NodeIDs running it
-	nc    *nats.Conn
+	mu        sync.RWMutex
+	nodes     map[string]*NodeState
+	apps      map[string][]string // AppID -> NodeIDs running it
+	endpoints []ComponentEndpoint
+	nc        *nats.Conn
 }
 
 func NewOrchestrator(nc *nats.Conn) *Orchestrator {
@@ -70,13 +81,15 @@ func (o *Orchestrator) handleRegister(msg *nats.Msg) {
 
 	o.mu.Lock()
 	o.nodes[req.NodeId] = &NodeState{
-		NodeID:   req.NodeId,
-		Hostname: req.Hostname,
-		LastSeen: time.Now(),
+		NodeID:        req.NodeId,
+		Hostname:      req.Hostname,
+		Role:          req.Role,
+		AdvertiseAddr: req.AdvertiseAddr,
+		LastSeen:      time.Now(),
 	}
 	o.mu.Unlock()
 
-	slog.Info("Node registered", "node_id", req.NodeId, "hostname", req.Hostname)
+	slog.Info("Node registered", "node_id", req.NodeId, "hostname", req.Hostname, "role", req.Role, "advertise", req.AdvertiseAddr)
 
 	// Send ack
 	resp := &pb.RegisterNodeResponse{
@@ -131,8 +144,23 @@ func (o *Orchestrator) handleAppRegistration(msg *nats.Msg) {
 	}
 
 	o.mu.Lock()
-	// Just simple logging/tracking for now
-	slog.Info("App component registered", "app_id", req.AppId, "component_id", req.ComponentId, "node_id", req.NodeId)
+	replaced := false
+	for i, ep := range o.endpoints {
+		if ep.AppID == req.AppId && ep.ComponentID == req.ComponentId && ep.NodeID == req.NodeId {
+			o.endpoints[i].Endpoint = req.Endpoint
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		o.endpoints = append(o.endpoints, ComponentEndpoint{
+			AppID:       req.AppId,
+			ComponentID: req.ComponentId,
+			NodeID:      req.NodeId,
+			Endpoint:    req.Endpoint,
+		})
+	}
+	slog.Info("App component registered", "app_id", req.AppId, "component_id", req.ComponentId, "node_id", req.NodeId, "endpoint", req.Endpoint)
 	o.mu.Unlock()
 
 	// Send ack
@@ -143,68 +171,161 @@ func (o *Orchestrator) handleAppRegistration(msg *nats.Msg) {
 	}
 }
 
-// DeployApp schedules components to the least loaded nodes and sends START_APP commands
-func (o *Orchestrator) DeployApp(req DeployRequest) error {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-
-	// Identify active nodes (seen in last 30s)
-	activeNodes := make(map[string]*NodeState)
+func (o *Orchestrator) activeNodes() map[string]*NodeState {
+	active := make(map[string]*NodeState)
 	now := time.Now()
 	for id, node := range o.nodes {
 		if now.Sub(node.LastSeen) < 30*time.Second {
-			activeNodes[id] = node
+			active[id] = node
 		}
 	}
+	return active
+}
 
-	if len(activeNodes) == 0 {
+func nodeLoad(node *NodeState) float32 {
+	if node.Metrics == nil {
+		return 0
+	}
+	return node.Metrics.CpuPercent + node.Metrics.MemoryPercent
+}
+
+// selectTargets picks node ids for one component.
+// placement "main" uses the least-loaded node that registered as main.
+// placement "each" uses every active node once (the main node and every subordinate).
+// placement "any" (the default) spreads copies across the least-loaded nodes and
+// only reuses a node when count is larger than the number of nodes.
+func selectTargets(active map[string]*NodeState, placement string, count int) ([]string, error) {
+	if placement == "" {
+		placement = "any"
+	}
+	switch placement {
+	case "any", "main", "each":
+	default:
+		return nil, fmt.Errorf("unknown placement %q", placement)
+	}
+	if len(active) == 0 {
+		return nil, fmt.Errorf("no active nodes available to deploy app")
+	}
+	if count < 1 {
+		count = 1
+	}
+
+	pool := make(map[string]*NodeState, len(active))
+	for id, node := range active {
+		if placement == "main" && node.Role != "main" {
+			continue
+		}
+		pool[id] = node
+	}
+	if len(pool) == 0 {
+		return nil, fmt.Errorf("no active node with role %q", placement)
+	}
+
+	if placement == "each" {
+		ids := make([]string, 0, len(pool))
+		for id := range pool {
+			ids = append(ids, id)
+		}
+		return ids, nil
+	}
+
+	chosen := make([]string, 0, count)
+	used := map[string]bool{}
+	for len(chosen) < count {
+		var best string
+		var bestLoad float32
+		have := false
+		for id, node := range pool {
+			if used[id] && len(used) < len(pool) {
+				continue
+			}
+			load := nodeLoad(node)
+			if !have || load < bestLoad {
+				best = id
+				bestLoad = load
+				have = true
+			}
+		}
+		if !have {
+			return nil, fmt.Errorf("no node available for placement %q", placement)
+		}
+		chosen = append(chosen, best)
+		used[best] = true
+		if len(used) == len(pool) {
+			used = map[string]bool{}
+		}
+	}
+	return chosen, nil
+}
+
+func (o *Orchestrator) dispatch(appID, component string, nodes []string, kind pb.NodeCommand_Type) {
+	for _, nodeID := range nodes {
+		slog.Info("Scheduling component", "app_id", appID, "component", component, "node_id", nodeID, "command", kind.String())
+		cmd := &pb.NodeCommand{
+			Type:       kind,
+			AppId:      appID,
+			Components: []string{component},
+		}
+		cmdData, _ := proto.Marshal(cmd)
+		topic := fmt.Sprintf("c2.node.%s.command", nodeID)
+		if err := o.nc.Publish(topic, cmdData); err != nil {
+			slog.Error("Failed to send command to node", "err", err, "node_id", nodeID)
+		}
+	}
+}
+
+// DeployApp schedules components and sends START_APP commands.
+func (o *Orchestrator) DeployApp(req DeployRequest) error {
+	return o.place(req, pb.NodeCommand_START_APP)
+}
+
+// StopApp sends STOP_APP using the same placement rules as DeployApp.
+func (o *Orchestrator) StopApp(req DeployRequest) error {
+	return o.place(req, pb.NodeCommand_STOP_APP)
+}
+
+func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	active := o.activeNodes()
+	if len(active) == 0 {
 		return fmt.Errorf("no active nodes available to deploy app")
 	}
 
-	// Schedule each requested component
 	for _, compReq := range req.Components {
-		for i := 0; i < compReq.Count; i++ {
-			// Find least loaded node
-			var bestNode string
-			var lowestLoad float32 = -1.0
+		placement := compReq.Placement
+		if placement == "" {
+			placement = "any"
+		}
+		nodes, err := selectTargets(active, placement, compReq.Count)
+		if err != nil {
+			return fmt.Errorf("%s: %w", compReq.Name, err)
+		}
+		o.dispatch(req.AppID, compReq.Name, nodes, kind)
+	}
+	return nil
+}
 
-			for id, node := range activeNodes {
-				var load float32 = 0.0
-				if node.Metrics != nil {
-					// Naive load metric: CPU + Memory
-					load = node.Metrics.CpuPercent + node.Metrics.MemoryPercent
-				}
+// Nodes returns a snapshot of registered nodes and the component endpoints they published.
+func (o *Orchestrator) Nodes() []NodeView {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
 
-				if lowestLoad == -1.0 || load < lowestLoad {
-					lowestLoad = load
-					bestNode = id
-				}
-			}
-
-			if bestNode == "" {
-				// Fallback if no best node found for some reason
-				for id := range activeNodes {
-					bestNode = id
-					break
-				}
-			}
-
-			slog.Info("Scheduling component", "app_id", req.AppID, "component", compReq.Name, "node_id", bestNode, "load", lowestLoad)
-
-			// Send command
-			cmd := &pb.NodeCommand{
-				Type:       pb.NodeCommand_START_APP,
-				AppId:      req.AppID,
-				Components: []string{compReq.Name},
-			}
-			cmdData, _ := proto.Marshal(cmd)
-			topic := fmt.Sprintf("c2.node.%s.command", bestNode)
-
-			if err := o.nc.Publish(topic, cmdData); err != nil {
-				slog.Error("Failed to send command to node", "err", err, "node_id", bestNode)
+	views := make([]NodeView, 0, len(o.nodes))
+	for _, node := range o.nodes {
+		view := NodeView{
+			NodeID:        node.NodeID,
+			Role:          node.Role,
+			AdvertiseAddr: node.AdvertiseAddr,
+			LastSeen:      node.LastSeen,
+		}
+		for _, ep := range o.endpoints {
+			if ep.NodeID == node.NodeID {
+				view.Components = append(view.Components, ep)
 			}
 		}
+		views = append(views, view)
 	}
-
-	return nil
+	return views
 }

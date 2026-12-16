@@ -16,14 +16,14 @@ run() {
   fi
   sleep 15
 }
-run nvidia2 local "$PWD/$MODEL_ENGINE"
-run nvidia1 "${PEERS[0]}" "\$HOME/$REPO_DIR/$APP_REL/$MODEL_ENGINE"
+run nvidia1 local "$PWD/$MODEL_ENGINE"
+run nvidia2 "${PEERS[0]}" "\$HOME/$REPO_DIR/$APP_REL/$MODEL_ENGINE"
 run nvidia3 "${PEERS[1]}" "\$HOME/$REPO_DIR/$APP_REL/$MODEL_ENGINE"
 python3 - "$OUT" <<'PY'
 import re, sys, os
 from statistics import mean
 d = sys.argv[1]
-for b in ("nvidia2", "nvidia1", "nvidia3"):
+for b in ("nvidia1", "nvidia2", "nvidia3"):
     p = os.path.join(d, b + ".log")
     if not os.path.exists(p):
         continue

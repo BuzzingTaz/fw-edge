@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 type DeployRequest struct {
@@ -12,8 +13,18 @@ type DeployRequest struct {
 }
 
 type ComponentReq struct {
-	Name  string `json:"name"`
-	Count int    `json:"count"`
+	Name      string `json:"name"`
+	Count     int    `json:"count"`
+	Placement string `json:"placement"` // any (default), main, each
+}
+
+// NodeView is the JSON snapshot returned by GET /api/v1/nodes.
+type NodeView struct {
+	NodeID        string              `json:"node_id"`
+	Role          string              `json:"role"`
+	AdvertiseAddr string              `json:"advertise_addr"`
+	LastSeen      time.Time           `json:"last_seen"`
+	Components    []ComponentEndpoint `json:"components"`
 }
 
 type APIServer struct {
@@ -42,6 +53,8 @@ func corsMiddleware(next http.Handler) http.Handler {
 func (s *APIServer) Start(addr string) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/deploy", s.handleDeploy)
+	mux.HandleFunc("/api/v1/stop", s.handleStop)
+	mux.HandleFunc("/api/v1/nodes", s.handleNodes)
 
 	slog.Info("Starting HTTP API", "addr", addr)
 	return http.ListenAndServe(addr, corsMiddleware(mux))
@@ -66,4 +79,34 @@ func (s *APIServer) handleDeploy(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("Deployment started\n"))
+}
+
+func (s *APIServer) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req DeployRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if err := s.orch.StopApp(req); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte("Stop started\n"))
+}
+
+func (s *APIServer) handleNodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.orch.Nodes())
 }

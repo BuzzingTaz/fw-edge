@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs ON a compute board. Usage: bash scripts/node_ctl.sh start|stop [node-id] [mqtt-broker]
-#   node-id (node1|node2|node3) and mqtt-broker (e.g. tcp://10.42.1.102:1884) enable the MQTT
+#   node-id (node1|node2|node3) and mqtt-broker (e.g. tcp://10.42.1.101:1884) enable the MQTT
 #   transport in addition to gRPC; the scheduler's -transport flag decides which one is used.
 cd "$(dirname "$0")/.."
 source scripts/cluster.env

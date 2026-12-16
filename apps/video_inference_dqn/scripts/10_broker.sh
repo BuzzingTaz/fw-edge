@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MQTT broker (Mosquitto) on nvidia2, port 1884. Usage: bash scripts/10_broker.sh start|stop|status
+# MQTT broker (Mosquitto) on nvidia1 (node1), port 1884. Usage: bash scripts/10_broker.sh start|stop|status
 # Uses the mosquitto binary if installed (sudo apt-get install -y mosquitto),
 # otherwise the eclipse-mosquitto:2 Docker image.
 cd "$(dirname "$0")/.."

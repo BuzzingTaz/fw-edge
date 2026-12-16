@@ -25,6 +25,9 @@ message AppRegistrationRequest {
     string app_id = 1;
     string component_id = 2; // e.g., "compute-1"
     string node_id = 3;
+    // host:port other components dial. Compute publishes this so the scheduler
+    // does not need a hard-coded address per board.
+    string endpoint = 4;
 }
 
 message AppRegistrationResponse {
@@ -35,7 +38,11 @@ message AppRegistrationResponse {
 message RegisterNodeRequest {
     string node_id = 1;
     string hostname = 2;
-    // We can add capabilities here later
+    // "main" runs the edge NATS bus and receives main-pinned components.
+    // "subordinate" only runs components placed on every node.
+    string role = 3;
+    // Address other nodes use to reach services on this board.
+    string advertise_addr = 4;
 }
 
 // Acknowledgment from Central Engine

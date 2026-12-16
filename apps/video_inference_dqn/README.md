@@ -210,10 +210,10 @@ These changes apply to every policy, including the previous DQN, so that all pol
 
 ## Getting started
 
-Requirements: JetPack 6 with TensorRT and CUDA on every board; Go 1.21 or later on nvidia2; Python 3.10 with `ultralytics`, `opencv-python`, `grpcio` and `numpy`. Board addresses, user names and paths are set in `scripts/cluster.env`.
+Requirements: JetPack 6 with TensorRT and CUDA on every board; Go 1.21 or later on nvidia1; Python 3.10 with `ultralytics`, `opencv-python`, `grpcio` and `numpy`. Board addresses, user names and paths are set in `scripts/cluster.env`.
 
 ```bash
-# On nvidia2, from apps/video_inference_dqn:
+# On nvidia1 (node1), from apps/video_inference_dqn:
 
 # 1. Check software versions and dependencies (run on each board)
 bash scripts/00_check_node.sh
