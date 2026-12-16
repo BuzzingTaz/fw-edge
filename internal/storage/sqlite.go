@@ -5,10 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	pb "github.com/BuzzingTaz/fw-edge-apps/proto"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/mattn/go-sqlite3"
 )
 
 type SQLiteStorage struct {
@@ -194,19 +195,28 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		return err
 	}
 
-	var from, to sql.NullTime
+	// MIN/MAX drop the column's datetime type, so the driver returns text.
+	var fromRaw, toRaw sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 		SELECT MIN(meas_time), MAX(meas_time)
 		FROM measurement_events
 		WHERE task_id IN (
 			SELECT task_id FROM measurement_events WHERE user_id = ?
 		)
-	`, userID).Scan(&from, &to)
+	`, userID).Scan(&fromRaw, &toRaw)
 	if err != nil {
 		return fmt.Errorf("failed to query run time span: %w", err)
 	}
-	if !from.Valid || !to.Valid {
+	if !fromRaw.Valid || !toRaw.Valid || fromRaw.String == "" || toRaw.String == "" {
 		return nil
+	}
+	from, err := parseSQLiteTime(fromRaw.String)
+	if err != nil {
+		return fmt.Errorf("failed to parse run start %q: %w", fromRaw.String, err)
+	}
+	to, err := parseSQLiteTime(toRaw.String)
+	if err != nil {
+		return fmt.Errorf("failed to parse run end %q: %w", toRaw.String, err)
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
@@ -216,7 +226,7 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		FROM resource_samples
 		WHERE meas_time >= ? AND meas_time <= ?
 		ORDER BY meas_time, node_id
-	`, from.Time.Add(-2*time.Second), to.Time.Add(2*time.Second))
+	`, from.Add(-2*time.Second), to.Add(2*time.Second))
 	if err != nil {
 		return fmt.Errorf("failed to query resource samples: %w", err)
 	}
@@ -253,6 +263,22 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		}
 	}
 	return rows.Err()
+}
+
+func parseSQLiteTime(value string) (time.Time, error) {
+	value = strings.TrimSuffix(value, "Z")
+	var last error
+	for _, format := range sqlite3.SQLiteTimestampFormats {
+		parsed, err := time.ParseInLocation(format, value, time.UTC)
+		if err == nil {
+			return parsed, nil
+		}
+		last = err
+	}
+	if last == nil {
+		last = fmt.Errorf("no timestamp formats configured")
+	}
+	return time.Time{}, last
 }
 
 func formatFloat(v float64) string {

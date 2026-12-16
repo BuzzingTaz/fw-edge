@@ -410,7 +410,7 @@ func readThermal(sys string, s *jetsonSample) {
 	var hasTJ, hasGPU, hasCPU bool
 	for _, zone := range zones {
 		typ, ok := readTrimmed(filepath.Join(zone, "type"))
-		if !ok {
+		if !ok || !usefulThermal(typ) {
 			continue
 		}
 		milli, ok := readFloatFile(filepath.Join(zone, "temp"))
@@ -443,6 +443,23 @@ func readThermal(sys string, s *jetsonSample) {
 		s.TempC, s.HasTemp = gpu, true
 	case hasCPU:
 		s.TempC, s.HasTemp = cpu, true
+	}
+}
+
+// usefulThermal is the zones whose temperature we record.
+// Orin CV zones (cv0-thermal and its siblings) block forever on a read of
+// temp while that block is clock-gated. Opening one of them stalled the
+// monitor before it could publish a single sample.
+func usefulThermal(typ string) bool {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "tj", "tj-thermal", "gpu", "gpu-thermal", "cpu", "cpu-thermal", "thermal":
+		return true
+	default:
+		lower := strings.ToLower(typ)
+		if strings.Contains(lower, "cv") {
+			return false
+		}
+		return strings.Contains(lower, "tj") || strings.Contains(lower, "gpu") || strings.Contains(lower, "cpu")
 	}
 }
 
