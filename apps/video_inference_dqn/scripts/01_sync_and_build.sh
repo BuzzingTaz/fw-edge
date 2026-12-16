@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run on the main board from apps/video_inference_dqn: bash scripts/01_sync_and_build.sh
-# 1) builds the Go binaries once on nvidia2 (static, arm64 -> runs on every Orin),
+# 1) builds the Go binaries once on nvidia1 (static, arm64 -> runs on every Orin),
 # 2) rsyncs source + compute_bin to the peers (no .engine, no .git, no results),
 # 3) builds a per-device FP16 TensorRT engine on every board.
 set -euo pipefail
@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 source scripts/cluster.env
 export PATH=$PATH:/usr/local/go/bin
 
-echo "=== go build on nvidia2"
+echo "=== go build on nvidia1"
 ( cd "$MODULE_DIR" &&
   CGO_ENABLED=0 go build -o "$APP_DIR/compute_bin"   ./apps/video_inference_dqn/compute &&
   CGO_ENABLED=0 go build -o "$APP_DIR/scheduler_bin" ./apps/video_inference_dqn/scheduler &&

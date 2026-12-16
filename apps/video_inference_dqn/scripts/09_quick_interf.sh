@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Quick interference test: a second YOLO job on nvidia1 (fast board) from ~30 s to ~70 s.
+# Quick interference test: a second YOLO job on nvidia2 (node2) from ~30 s to ~70 s.
 # 120 FPS (20 streams x 6 FPS), 90 s per run, 6 policies.
 cd "$(dirname "$0")/.."
 source scripts/cluster.env
@@ -8,7 +8,7 @@ ssh "$P" 'DF=$(ls -d /sys/class/devfreq/*gpu* 2>/dev/null | head -1)
   HI=$(tr " " "\n" < $DF/available_frequencies | sort -n | tail -1)
   LO=$(tr " " "\n" < $DF/available_frequencies | sort -n | head -1)
   echo $HI | sudo -n tee $DF/max_freq >/dev/null; echo $LO | sudo -n tee $DF/min_freq >/dev/null
-  echo "nvidia1 GPU clock reset: max $(cat $DF/max_freq)"; ls ~/drl/*.engine'
+  echo "nvidia2 GPU clock reset: max $(cat $DF/max_freq)"; ls ~/drl/*.engine'
 for p in 10 9 7 6 5 -1; do
   L="dyn_interf_q_p${p}_n20"
   [ -f "results/$L/summary.json" ] && { echo "skip $L"; continue; }

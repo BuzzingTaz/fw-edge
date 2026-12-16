@@ -42,7 +42,7 @@ def main():
 
     secs = sorted(per_sec)
     tot = [max(1, sum(per_sec[s])) for s in secs]
-    BOARD = {0: "node1 (nvidia2, 15W)", 1: "node2 (nvidia1, MAXN)", 2: "node3 (nvidia3, 15W)"}
+    BOARD = {0: "node1 (nvidia1, MAXN)", 1: "node2 (nvidia2, 15W)", 2: "node3 (nvidia3, 15W)"}
     labels = [BOARD.get(i, f"node{i+1}") for i in range(n_nodes)] + ["skipped/dropped"]
 
     # Two-level runs: which policy the agent had selected, per second (from scheduler_metrics.csv)

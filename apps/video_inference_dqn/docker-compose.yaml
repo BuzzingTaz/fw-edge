@@ -1,5 +1,9 @@
 # DQN app only. Does not start video_inference_jetson.
 # Host networking matches the ports the scheduler and compute processes dial.
+#
+# C2 starts the `compute` service (and its Python worker) on each edge node.
+# The scheduler and the load generator stay on the main board and are started
+# by scripts/03_run.sh, so a new policy does not need a new image.
 
 services:
   clientif:
@@ -50,7 +54,9 @@ services:
     environment:
       - DQN_EPSILON=0
 
-  compute1:
+  # One pair per board. The engine places this service on every node;
+  # host networking means each board listens on the same port.
+  compute:
     build:
       context: ../..
       dockerfile: apps/video_inference_dqn/Dockerfile
@@ -58,57 +64,29 @@ services:
         SERVICE_NAME: compute
     network_mode: host
     command: ["./service", "-port=9997", "-udp-port=5000", "-tracker-port=5005"]
+    environment:
+      APP_ID: video_inference_dqn
+      COMPONENT_ID: compute
+      CENTRAL_NATS_URL: ${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
+      NODE_ID: ${NODE_ID:-}
+      ADVERTISE_ADDR: ${ADVERTISE_ADDR:-}
+    depends_on:
+      - compute-py
 
-  compute1-py:
+  compute-py:
     build:
       context: ../..
-      dockerfile: apps/video_inference_dqn/Dockerfile.python
+      dockerfile: Dockerfile.jetson
+    runtime: nvidia
+    ipc: host
     network_mode: host
     working_dir: /app
+    volumes:
+      - ${HOST_PROJECT_DIR:-../..}:/app
     command:
       - python3
       - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
+      - --model
+      - /app/apps/video_inference_dqn/${MODEL_ENGINE:-yolo11n.engine}
       - --tcp-port=5000
       - --tracker-port=5005
-
-  compute2:
-    build:
-      context: ../..
-      dockerfile: apps/video_inference_dqn/Dockerfile
-      args:
-        SERVICE_NAME: compute
-    network_mode: host
-    command: ["./service", "-port=9995", "-udp-port=5001", "-tracker-port=5006"]
-
-  compute2-py:
-    build:
-      context: ../..
-      dockerfile: apps/video_inference_dqn/Dockerfile.python
-    network_mode: host
-    working_dir: /app
-    command:
-      - python3
-      - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
-      - --tcp-port=5001
-      - --tracker-port=5006
-
-  compute3:
-    build:
-      context: ../..
-      dockerfile: apps/video_inference_dqn/Dockerfile
-      args:
-        SERVICE_NAME: compute
-    network_mode: host
-    command: ["./service", "-port=9993", "-udp-port=5002", "-tracker-port=5007"]
-
-  compute3-py:
-    build:
-      context: ../..
-      dockerfile: apps/video_inference_dqn/Dockerfile.python
-    network_mode: host
-    working_dir: /app
-    command:
-      - python3
-      - apps/video_inference_dqn/compute/edge-compute-yolo/main.py
-      - --tcp-port=5002
-      - --tracker-port=5007

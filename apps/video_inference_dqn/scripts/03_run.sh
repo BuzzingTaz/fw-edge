@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One experiment run. Run on nvidia2 with nodes already started.
+# One experiment run. Run on nvidia1 (node1) with nodes already started.
 # Usage: bash scripts/03_run.sh <label> <policy> <streams> [duration=90] [fps=30] [extra scheduler flags...]
 #   policy: -1=old DQN sidecar  -2=old DDQN sidecar  0/1/4 pin node1/2/3  2=greedy  3=round-robin
 #           5=least-in-flight  6=SED  7=SED+shed  8=per-frame DDQN  9=per-frame DQN
@@ -10,6 +10,26 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 source scripts/cluster.env
+
+# Prefer the endpoints compute registered with the engine. The main node is node1.
+if [ -n "${ENGINE_URL:-}" ]; then
+  mapfile -t _EPS < <(curl -sf -m 2 "$ENGINE_URL/api/v1/nodes" | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)
+rows = []
+for n in nodes:
+    for c in n.get("components") or []:
+        if c.get("component_id") == "compute" and c.get("endpoint"):
+            rows.append((0 if n.get("role") == "main" else 1, c["endpoint"]))
+for _, ep in sorted(rows):
+    print(ep)
+' 2>/dev/null || true)
+  [ -n "${_EPS[0]:-}" ] && NODE1="${_EPS[0]}"
+  [ -n "${_EPS[1]:-}" ] && NODE2="${_EPS[1]}"
+  [ -n "${_EPS[2]:-}" ] && NODE3="${_EPS[2]}"
+  [ -n "${_EPS[0]:-}" ] && echo "compute endpoints: ${NODE1:-} ${NODE2:-} ${NODE3:-}"
+fi
+
 LABEL=$1; POLICY=$2; STREAMS=$3; DUR=${4:-90}; FPS=${5:-30}; shift 5 2>/dev/null || shift $#
 OUT="results/$LABEL"; mkdir -p "$OUT"
 

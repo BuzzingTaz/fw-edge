@@ -19,14 +19,18 @@ import (
 )
 
 var (
-	natsURL *string
-	nodeID  *string
+	natsURL       *string
+	nodeID        *string
+	nodeRole      *string
+	advertiseAddr *string
 )
 
 func init() {
 	godotenv.Load()
 	natsURL = flag.String("nats-url", "nats://localhost:4222", "Central Nats server URL for C2")
 	nodeID = flag.String("node-id", os.Getenv("NODE_ID"), "Unique ID of this edge node")
+	nodeRole = flag.String("node-role", envOr("NODE_ROLE", "subordinate"), "main or subordinate")
+	advertiseAddr = flag.String("advertise-addr", os.Getenv("ADVERTISE_ADDR"), "Address other nodes use to reach this board")
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
@@ -74,8 +78,10 @@ func main() {
 
 func registerWithEngine(nc *nats.Conn) {
 	req := &pb.RegisterNodeRequest{
-		NodeId:   *nodeID,
-		Hostname: *nodeID,
+		NodeId:        *nodeID,
+		Hostname:      *nodeID,
+		Role:          *nodeRole,
+		AdvertiseAddr: *advertiseAddr,
 	}
 	data, _ := proto.Marshal(req)
 
@@ -163,10 +169,8 @@ func runDockerCompose(appID string, components []string, args ...string) error {
 
 	c := exec.Command("docker", composeArgs...)
 	c.Dir = appDir
-	c.Env = os.Environ()
-	if hostDir := getHostProjectDir(); hostDir != "" {
-		c.Env = append(c.Env, "HOST_PROJECT_DIR="+hostDir)
-	}
+	hostDir := getHostProjectDir()
+	c.Env = composeEnv(hostDir)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
@@ -175,6 +179,42 @@ func runDockerCompose(appID string, components []string, args ...string) error {
 	}
 
 	return nil
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// composeEnv is the actor environment plus the identity of this node, so an
+// app compose file can publish CENTRAL_NATS_URL, NODE_ID and ADVERTISE_ADDR
+// into the containers it starts. Later values would be ignored by Go's
+// os.Getenv, so replaced keys are dropped from the inherited list first.
+func composeEnv(hostDir string) []string {
+	drop := map[string]bool{
+		"NODE_ID": true, "NODE_ROLE": true, "ADVERTISE_ADDR": true,
+		"CENTRAL_NATS_URL": true, "HOST_PROJECT_DIR": true,
+	}
+	env := make([]string, 0, len(os.Environ())+5)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if drop[key] {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env,
+		"NODE_ID="+*nodeID,
+		"NODE_ROLE="+*nodeRole,
+		"ADVERTISE_ADDR="+*advertiseAddr,
+		"CENTRAL_NATS_URL="+*natsURL,
+	)
+	if hostDir != "" {
+		env = append(env, "HOST_PROJECT_DIR="+hostDir)
+	}
+	return env
 }
 
 func getHostProjectDir() string {

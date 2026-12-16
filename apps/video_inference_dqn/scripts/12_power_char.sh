@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Power characterisation, about 20 minutes. Run on nvidia2 when no other experiment is running.
+# Power characterisation, about 20 minutes. Run on nvidia1 (node1) when no other experiment is running.
 #   A) all services stopped               -> static power of each board
 #   B) YOLO services running, no frames   -> idle power with the model loaded
 #   C) one board at a time at 10/20/30/40 FPS (other boards idle) -> dynamic power vs load
@@ -24,7 +24,7 @@ echo "== B. services running, no frames"
 bash scripts/02_start_nodes.sh start
 sleep 45; record services_idle 60
 echo "== C. one board at a time"
-# pin policies: 0 = node1 (nvidia2), 1 = node2 (nvidia1), 4 = node3 (nvidia3)
+# pin policies: 0 = node1 (nvidia1), 1 = node2 (nvidia2), 4 = node3 (nvidia3)
 for pair in "0:node1" "1:node2" "4:node3"; do
   pol=${pair%%:*}; nd=${pair##*:}
   for f in 10 20 30 40; do

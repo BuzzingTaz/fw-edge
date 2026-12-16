@@ -10,10 +10,19 @@ services:
         SERVICE_NAME: edge_actor
     container_name: fw-edge-actor
     environment:
-      - NATS_URL=nats://10.42.1.100:4222 # Engine NATS url
+      - NATS_URL=${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
       - NODE_ID=${NODE_ID:-} # Optional, defaults to hostname
-      - HOST_PROJECT_DIR=${PWD}
-    command: [ "./service", "-nats-url", "nats://10.42.1.100:4222" ]
+      - NODE_ROLE=${NODE_ROLE:-subordinate}
+      - ADVERTISE_ADDR=${ADVERTISE_ADDR:-}
+      - HOST_PROJECT_DIR=${HOST_PROJECT_DIR:-${PWD}}
+    command:
+      - ./service
+      - -nats-url
+      - ${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
+      - -node-role
+      - ${NODE_ROLE:-subordinate}
+      - -advertise-addr
+      - ${ADVERTISE_ADDR:-}
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock # Needed to spin up apps
@@ -27,11 +36,11 @@ services:
         SERVICE_NAME: resource_monitor
     container_name: fw-resource-monitor
     environment:
-      - NATS_URL=nats://10.42.1.101:4223 # Within edge NATS url
+      - NATS_URL=${EDGE_NATS_URL:-nats://10.42.1.101:4223}
       - NODE_ID=${NODE_ID:-}
       - HOST_PROC=/host/proc
       - HOST_SYS=/host/sys
-    command: [ "./service", "-nats-url", "nats://10.42.1.101:4223" ]
+    command: [ "./service", "-nats-url", "${EDGE_NATS_URL:-nats://10.42.1.101:4223}" ]
     restart: unless-stopped
     # Host PID namespace so tegrastats can be entered via nsenter -t 1.
     pid: host
@@ -59,8 +68,8 @@ services:
     container_name: fw-edge-ingest
     environment:
       - EDGE_NATS_URL=nats://edge_nats:4222
-      - CENTRAL_NATS_URL=nats://10.42.1.100:4222
-    command: [ "./service", "-edge-nats-url", "nats://edge_nats:4222", "-central-nats-url", "nats://10.42.1.100:4222", "-db-path", "/data/telemetry.db" ]
+      - CENTRAL_NATS_URL=${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
+    command: [ "./service", "-edge-nats-url", "nats://edge_nats:4222", "-central-nats-url", "${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}", "-db-path", "/data/telemetry.db" ]
     ports:
       - "8888:8888"
     volumes:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aggregate every results/<label>/ run into results/summary.csv and draw IEEE figures.
 
-Usage (on nvidia2 or your laptop after copying results/):
+Usage (on nvidia1 or your laptop after copying results/):
     python3 scripts/analyze.py [results_dir]
 
 Per run it reads:

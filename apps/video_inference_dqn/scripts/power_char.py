@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 RES = sys.argv[1] if len(sys.argv) > 1 else "results"
 VDD = re.compile(r"VDD_IN (\d+)mW")
 GPU_T = re.compile(r"gpu@([\d.]+)C", re.I)
-BOARD = {"node1": "nvidia2 (15 W)", "node2": "nvidia1 (MAXN SUPER)", "node3": "nvidia3 (15 W)"}
+BOARD = {"node1": "nvidia1 (MAXN SUPER)", "node2": "nvidia2 (15 W)", "node3": "nvidia3 (15 W)"}
 
 
 def read(path, skip_s=0, tail_s=0):
