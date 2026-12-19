@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -275,9 +276,23 @@ func (o *Orchestrator) runDeployment(
 			deploy.Stages[si][ci].Reused = allReused
 			o.mu.Unlock()
 
-			for _, d := range dispatches {
+			for idx, d := range dispatches {
+				sendCfg := d.cfg
+				if si == len(planned)-1 && ci == len(stage)-1 && idx == 0 {
+					if runID := strings.TrimSpace(appEnv["RUN_ID"]); runID != "" {
+						o.mu.RLock()
+						snap := deploy.clone()
+						o.mu.RUnlock()
+						if raw, err := marshalRunConfig(snap, runID); err == nil {
+							sendCfg = mergeConfig(sendCfg, map[string]string{
+								"RUN_ID":             runID,
+								"FW_RUN_CONFIG_JSON": string(raw),
+							})
+						}
+					}
+				}
 				o.dispatchOne(deploy.AppID, pc.spec.Name, d.nodeID, pb.NodeCommand_START_APP, dispatchOpts{
-					config:        d.cfg,
+					config:        sendCfg,
 					forceRecreate: needRecreate,
 					build:         needBuild,
 				})
@@ -366,6 +381,25 @@ func (o *Orchestrator) orderedComponentEndpointsLocked(appID, component string) 
 		}
 	}
 	return eps, nodeIDs
+}
+
+func marshalRunConfig(d Deployment, runID string) ([]byte, error) {
+	payload := struct {
+		DeployID  string                   `json:"deploy_id"`
+		AppID     string                   `json:"app_id"`
+		RunID     string                   `json:"run_id"`
+		StartedAt time.Time                `json:"started_at"`
+		Config    map[string]string        `json:"config"`
+		Stages    [][]StageComponentStatus `json:"stages"`
+	}{
+		DeployID:  d.DeployID,
+		AppID:     d.AppID,
+		RunID:     runID,
+		StartedAt: d.StartedAt,
+		Config:    d.Config,
+		Stages:    d.Stages,
+	}
+	return json.MarshalIndent(payload, "", "  ")
 }
 
 // GetDeployment returns a copy of one tracked deployment by ID.
