@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -30,32 +32,90 @@ type ComponentEndpoint struct {
 	Endpoint    string `json:"endpoint"`
 }
 
-type Orchestrator struct {
-	mu        sync.RWMutex
-	nodes     map[string]*NodeState
-	apps      map[string][]string // AppID -> NodeIDs running it
-	endpoints []ComponentEndpoint
-	desired   []desiredTarget
-	nc        *nats.Conn
-}
-
-// desiredTarget is one node a deploy asked to run a component on.
-type desiredTarget struct {
+type targetKey struct {
 	AppID     string
 	Component string
 	NodeID    string
 }
 
+type Orchestrator struct {
+	mu             sync.RWMutex
+	nodes          map[string]*NodeState
+	apps           map[string][]string // AppID -> NodeIDs running it
+	endpoints      []ComponentEndpoint
+	desired        []desiredTarget
+	lastConfigHash map[targetKey]string
+	deployments    map[string]*Deployment
+	deployOrder    []string
+	readyNotify    chan struct{}
+	appsDir        string
+	advertiseURL   string
+	baseCtx        context.Context
+	nc             *nats.Conn
+	publishFn      func(subject string, data []byte) error
+}
+
+// desiredTarget is one node a deploy asked to run a component on.
+type desiredTarget struct {
+	AppID       string
+	Component   string
+	NodeID      string
+	ExpectReady bool
+}
+
 func NewOrchestrator(nc *nats.Conn) *Orchestrator {
 	return &Orchestrator{
-		nodes: make(map[string]*NodeState),
-		apps:  make(map[string][]string),
-		nc:    nc,
+		nodes:          make(map[string]*NodeState),
+		apps:           make(map[string][]string),
+		lastConfigHash: make(map[targetKey]string),
+		deployments:    make(map[string]*Deployment),
+		readyNotify:    make(chan struct{}),
+		appsDir:        "apps",
+		baseCtx:        context.Background(),
+		nc:             nc,
 	}
+}
+
+// SetAppsDir sets the directory containing <app_id>/app.json manifests.
+func (o *Orchestrator) SetAppsDir(dir string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if dir != "" {
+		o.appsDir = dir
+	}
+}
+
+// SetAdvertiseURL sets the HTTP base URL injected into app containers as FW_ENGINE_URL.
+func (o *Orchestrator) SetAdvertiseURL(u string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.advertiseURL = u
+}
+
+func (o *Orchestrator) publish(subject string, data []byte) error {
+	if o.publishFn != nil {
+		return o.publishFn(subject, data)
+	}
+	if o.nc == nil {
+		return fmt.Errorf("nats connection not initialized")
+	}
+	return o.nc.Publish(subject, data)
+}
+
+func (o *Orchestrator) notifyReadyLocked() {
+	if o.readyNotify != nil {
+		close(o.readyNotify)
+	}
+	o.readyNotify = make(chan struct{})
 }
 
 // Start sets up subscriptions to listen for node registrations and status updates
 func (o *Orchestrator) Start(ctx context.Context) error {
+	o.mu.Lock()
+	if ctx != nil {
+		o.baseCtx = ctx
+	}
+	o.mu.Unlock()
 	// Listen for registrations
 	if _, err := o.nc.Subscribe("c2.engine.register", o.handleRegister); err != nil {
 		return fmt.Errorf("failed to subscribe to register topic: %w", err)
@@ -138,6 +198,12 @@ func (o *Orchestrator) registerNodeLocked(req *pb.RegisterNodeRequest) bool {
 				}
 			}
 			o.desired = des
+
+			for k := range o.lastConfigHash {
+				if drop[k.NodeID] {
+					delete(o.lastConfigHash, k)
+				}
+			}
 		}
 	}
 	if existing, ok := o.nodes[req.NodeId]; ok {
@@ -235,6 +301,7 @@ func (o *Orchestrator) registerAppLocked(req *pb.AppRegistrationRequest) bool {
 		NodeID:      req.NodeId,
 		Endpoint:    req.Endpoint,
 	})
+	o.notifyReadyLocked()
 	return !unchanged
 }
 
@@ -256,9 +323,45 @@ func nodeLoad(node *NodeState) float32 {
 	return node.Metrics.CpuPercent + node.Metrics.MemoryPercent
 }
 
-// selectTargets picks node ids for one component.
+// sortNodeIDs orders nodes deterministically: "main" role first, then by
+// AdvertiseAddr ascending (non-empty before empty), then by NodeID ascending.
+func sortNodeIDs(active map[string]*NodeState, ids []string) {
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := active[ids[i]], active[ids[j]]
+		aMain, bMain := a.Role == "main", b.Role == "main"
+		if aMain != bMain {
+			return aMain
+		}
+		if a.AdvertiseAddr != b.AdvertiseAddr {
+			if a.AdvertiseAddr == "" {
+				return false
+			}
+			if b.AdvertiseAddr == "" {
+				return true
+			}
+			return a.AdvertiseAddr < b.AdvertiseAddr
+		}
+		return ids[i] < ids[j]
+	})
+}
+
+func findMainAddr(active map[string]*NodeState) string {
+	ids := make([]string, 0, len(active))
+	for id, node := range active {
+		if node.Role == "main" {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	sortNodeIDs(active, ids)
+	return active[ids[0]].AdvertiseAddr
+}
+
+// selectTargets picks node ids for one component in deterministic slot order.
 // placement "main" uses the least-loaded node that registered as main.
-// placement "each" uses every active node once (the main node and every subordinate).
+// placement "each" uses every active node once (main first, then subordinates by address).
 // placement "any" (the default) spreads copies across the least-loaded nodes and
 // only reuses a node when count is larger than the number of nodes.
 func selectTargets(active map[string]*NodeState, placement string, count int) ([]string, error) {
@@ -278,22 +381,21 @@ func selectTargets(active map[string]*NodeState, placement string, count int) ([
 	}
 
 	pool := make(map[string]*NodeState, len(active))
+	poolIDs := make([]string, 0, len(active))
 	for id, node := range active {
 		if placement == "main" && node.Role != "main" {
 			continue
 		}
 		pool[id] = node
+		poolIDs = append(poolIDs, id)
 	}
 	if len(pool) == 0 {
 		return nil, fmt.Errorf("no active node with role %q", placement)
 	}
+	sortNodeIDs(pool, poolIDs)
 
 	if placement == "each" {
-		ids := make([]string, 0, len(pool))
-		for id := range pool {
-			ids = append(ids, id)
-		}
-		return ids, nil
+		return poolIDs, nil
 	}
 
 	chosen := make([]string, 0, count)
@@ -302,7 +404,8 @@ func selectTargets(active map[string]*NodeState, placement string, count int) ([
 		var best string
 		var bestLoad float32
 		have := false
-		for id, node := range pool {
+		for _, id := range poolIDs {
+			node := pool[id]
 			if used[id] && len(used) < len(pool) {
 				continue
 			}
@@ -357,14 +460,26 @@ func buildNodeCommand(appID, component string, kind pb.NodeCommand_Type, opts di
 }
 
 func (o *Orchestrator) dispatch(appID, component string, nodes []string, kind pb.NodeCommand_Type, opts dispatchOpts) {
+	for i, nodeID := range nodes {
+		nodeCfg := mergeConfig(opts.config, map[string]string{
+			"FW_SLOT_NAME":  fmt.Sprintf("node%d", i+1),
+			"FW_SLOT_INDEX": strconv.Itoa(i + 1),
+		})
+		o.dispatchOne(appID, component, nodeID, kind, dispatchOpts{
+			config:        nodeCfg,
+			forceRecreate: opts.forceRecreate,
+			build:         opts.build,
+		})
+	}
+}
+
+func (o *Orchestrator) dispatchOne(appID, component, nodeID string, kind pb.NodeCommand_Type, opts dispatchOpts) {
 	cmd := buildNodeCommand(appID, component, kind, opts)
 	cmdData, _ := proto.Marshal(cmd)
-	for _, nodeID := range nodes {
-		slog.Info("Scheduling component", "app_id", appID, "component", component, "node_id", nodeID, "command", kind.String())
-		topic := fmt.Sprintf("c2.node.%s.command", nodeID)
-		if err := o.nc.Publish(topic, cmdData); err != nil {
-			slog.Error("Failed to send command to node", "err", err, "node_id", nodeID)
-		}
+	slog.Info("Scheduling component", "app_id", appID, "component", component, "node_id", nodeID, "command", kind.String())
+	topic := fmt.Sprintf("c2.node.%s.command", nodeID)
+	if err := o.publish(topic, cmdData); err != nil {
+		slog.Error("Failed to send command to node", "err", err, "node_id", nodeID)
 	}
 }
 
@@ -373,8 +488,29 @@ func (o *Orchestrator) DeployApp(req DeployRequest) error {
 	return o.place(req, pb.NodeCommand_START_APP)
 }
 
-// StopApp sends STOP_APP using the same placement rules as DeployApp.
+// StopApp sends STOP_APP using explicit components or, if omitted, the app's manifest.
 func (o *Orchestrator) StopApp(req DeployRequest) error {
+	if len(req.Components) == 0 {
+		o.mu.RLock()
+		appsDir := o.appsDir
+		o.mu.RUnlock()
+
+		m, err := LoadAppManifest(appsDir, req.AppID)
+		if err != nil {
+			return &ManifestError{Err: err}
+		}
+		comps := make([]ComponentReq, 0, len(m.Components))
+		for i := len(m.Components) - 1; i >= 0; i-- {
+			c := m.Components[i]
+			comps = append(comps, ComponentReq{
+				Name:      c.Name,
+				Count:     c.Count,
+				Placement: c.Placement,
+				Config:    componentEnv(c, mergeConfig(m.Env, req.Config)),
+			})
+		}
+		req.Components = comps
+	}
 	return o.place(req, pb.NodeCommand_STOP_APP)
 }
 
@@ -431,6 +567,10 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 }
 
 func (o *Orchestrator) setDesired(appID, component string, nodes []string) {
+	o.setDesiredWithReady(appID, component, nodes, true)
+}
+
+func (o *Orchestrator) setDesiredWithReady(appID, component string, nodes []string, expectReady bool) {
 	kept := o.desired[:0]
 	for _, d := range o.desired {
 		if d.AppID == appID && d.Component == component {
@@ -440,7 +580,12 @@ func (o *Orchestrator) setDesired(appID, component string, nodes []string) {
 	}
 	o.desired = kept
 	for _, id := range nodes {
-		o.desired = append(o.desired, desiredTarget{AppID: appID, Component: component, NodeID: id})
+		o.desired = append(o.desired, desiredTarget{
+			AppID:       appID,
+			Component:   component,
+			NodeID:      id,
+			ExpectReady: expectReady,
+		})
 	}
 }
 
@@ -448,6 +593,7 @@ func (o *Orchestrator) clearDesired(appID, component string, nodes []string) {
 	drop := make(map[string]bool, len(nodes))
 	for _, id := range nodes {
 		drop[id] = true
+		delete(o.lastConfigHash, targetKey{AppID: appID, Component: component, NodeID: id})
 	}
 	kept := o.desired[:0]
 	for _, d := range o.desired {
@@ -467,14 +613,48 @@ func (o *Orchestrator) clearDesired(appID, component string, nodes []string) {
 	o.endpoints = eps
 }
 
-// Ready reports whether every node from the latest deploy has registered an endpoint.
+func (o *Orchestrator) clearNodeEndpointLocked(appID, component, nodeID string) {
+	eps := o.endpoints[:0]
+	for _, ep := range o.endpoints {
+		if ep.AppID == appID && ep.ComponentID == component && ep.NodeID == nodeID {
+			continue
+		}
+		eps = append(eps, ep)
+	}
+	o.endpoints = eps
+}
+
+func (o *Orchestrator) hasEndpointLocked(appID, component, nodeID string) bool {
+	for _, ep := range o.endpoints {
+		if ep.AppID == appID && ep.ComponentID == component && ep.NodeID == nodeID && ep.Endpoint != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Ready reports whether every ready-tracked node from the latest deploy has registered an endpoint.
 func (o *Orchestrator) Ready(appID string) ReadyReport {
+	return o.ReadyComponent(appID, "")
+}
+
+// ReadyComponent reports readiness for one app, optionally filtered to a single component.
+func (o *Orchestrator) ReadyComponent(appID, component string) ReadyReport {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
+	return o.readyLocked(appID, component)
+}
 
+func (o *Orchestrator) readyLocked(appID, component string) ReadyReport {
 	report := ReadyReport{}
 	for _, d := range o.desired {
+		if !d.ExpectReady {
+			continue
+		}
 		if appID != "" && d.AppID != appID {
+			continue
+		}
+		if component != "" && d.Component != component {
 			continue
 		}
 		report.Expected++
