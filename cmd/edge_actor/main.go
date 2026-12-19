@@ -67,16 +67,16 @@ func main() {
 	}
 
 	// Register with Central Engine
-	registerWithEngine(nc)
+	registerWithEngine(nc, true)
 
-	// Status heartbeat
+	// Status heartbeat (also re-registers so a restarted engine recovers this node)
 	go statusHeartbeat(ctx, nc)
 
 	<-ctx.Done()
 	slog.Info("Shutting down Edge Actor...")
 }
 
-func registerWithEngine(nc *nats.Conn) {
+func registerWithEngine(nc *nats.Conn, verbose bool) {
 	req := &pb.RegisterNodeRequest{
 		NodeId:        *nodeID,
 		Hostname:      *nodeID,
@@ -98,7 +98,9 @@ func registerWithEngine(nc *nats.Conn) {
 	}
 
 	if resp.Success {
-		slog.Info("Successfully registered with Central Engine", "msg", resp.Message)
+		if verbose {
+			slog.Info("Successfully registered with Central Engine", "msg", resp.Message)
+		}
 	} else {
 		slog.Error("Registration rejected", "msg", resp.Message)
 	}
@@ -111,6 +113,7 @@ func statusHeartbeat(ctx context.Context, nc *nats.Conn) {
 	for {
 		select {
 		case <-ticker.C:
+			registerWithEngine(nc, false)
 			// Just send an empty active_apps list for now.
 			// Later we can track which apps are actually running by asking docker.
 			status := &pb.NodeStatus{
@@ -137,7 +140,7 @@ func handleCommand(msg *nats.Msg) {
 	switch cmd.Type {
 	case pb.NodeCommand_START_APP:
 		go func() {
-			err := runDockerCompose(cmd.AppId, cmd.Components, "up", "-d")
+			err := runDockerCompose(cmd.AppId, cmd.Components, "up", "-d", "--build")
 			if err != nil {
 				slog.Error("Failed to start app", "app_id", cmd.AppId, "err", err)
 			} else {

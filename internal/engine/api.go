@@ -18,6 +18,15 @@ type ComponentReq struct {
 	Placement string `json:"placement"` // any (default), main, each
 }
 
+// ReadyReport is the JSON body of GET /api/v1/ready.
+type ReadyReport struct {
+	Ready     bool     `json:"ready"`
+	Expected  int      `json:"expected"`
+	Online    int      `json:"online"`
+	Endpoints []string `json:"endpoints"`
+	Pending   []string `json:"pending"`
+}
+
 // NodeView is the JSON snapshot returned by GET /api/v1/nodes.
 type NodeView struct {
 	NodeID        string              `json:"node_id"`
@@ -55,6 +64,7 @@ func (s *APIServer) Start(addr string) error {
 	mux.HandleFunc("/api/v1/deploy", s.handleDeploy)
 	mux.HandleFunc("/api/v1/stop", s.handleStop)
 	mux.HandleFunc("/api/v1/nodes", s.handleNodes)
+	mux.HandleFunc("/api/v1/ready", s.handleReady)
 
 	slog.Info("Starting HTTP API", "addr", addr)
 	return http.ListenAndServe(addr, corsMiddleware(mux))
@@ -100,6 +110,15 @@ func (s *APIServer) handleStop(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("Stop started\n"))
+}
+
+func (s *APIServer) handleReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.orch.Ready(r.URL.Query().Get("app_id")))
 }
 
 func (s *APIServer) handleNodes(w http.ResponseWriter, r *http.Request) {
