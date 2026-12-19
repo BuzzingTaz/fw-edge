@@ -1,0 +1,77 @@
+{
+  "app_id": "video_inference_dqn",
+  "env": {
+    "RUN_ID": "default_run",
+    "TRANSPORT": "grpc",
+    "POLICY": "13",
+    "EPSILON": "0",
+    "EPSILON_MIN": "0",
+    "STREAMS": "10",
+    "FPS": "15",
+    "DURATION": "70",
+    "WARMUP": "10",
+    "MAX_INFLIGHT": "32",
+    "NO_FAILOVER": "",
+    "SLO_MS": "100",
+    "MODEL_ENGINE": "yolo11n.engine",
+    "META_MODEL": "",
+    "RL_MODEL": "",
+    "MQTT_BROKER": "",
+    "MQTT_PORT": "1884",
+    "MQTT_QOS": "0",
+    "JPEG_DIR": ""
+  },
+  "components": [
+    {
+      "name": "compute",
+      "placement": "each",
+      "env_keys": ["TRANSPORT", "MODEL_ENGINE", "MQTT_BROKER", "MQTT_PORT", "MQTT_QOS"],
+      "wait_ready": true,
+      "ready_timeout_s": 300
+    },
+    {
+      "name": "dqn",
+      "placement": "main",
+      "env_keys": ["EPSILON"],
+      "when": { "POLICY": ["-1", "-2"] },
+      "wait_ready": false
+    },
+    {
+      "name": "scheduler",
+      "placement": "main",
+      "depends_on": ["compute", "mosquitto", "dqn"],
+      "env_keys": [
+        "RUN_ID",
+        "POLICY",
+        "EPSILON",
+        "EPSILON_MIN",
+        "RL_MODEL",
+        "META_MODEL",
+        "SLO_MS",
+        "MAX_INFLIGHT",
+        "NO_FAILOVER",
+        "TRANSPORT",
+        "MQTT_BROKER",
+        "MQTT_PORT",
+        "MQTT_QOS"
+      ],
+      "wait_ready": true,
+      "ready_timeout_s": 60
+    },
+    {
+      "name": "benchmark",
+      "placement": "main",
+      "depends_on": ["scheduler"],
+      "env_keys": ["RUN_ID", "STREAMS", "FPS", "DURATION", "WARMUP", "JPEG_DIR"],
+      "recreate": true,
+      "wait_ready": false
+    },
+    {
+      "name": "mosquitto",
+      "placement": "main",
+      "env_keys": ["MQTT_PORT"],
+      "when": { "TRANSPORT": ["mqtt"] },
+      "wait_ready": false
+    }
+  ]
+}

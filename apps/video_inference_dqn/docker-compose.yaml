@@ -1,11 +1,18 @@
 # DQN app only. Does not start video_inference_jetson.
 # Host networking matches the ports the scheduler and compute processes dial.
 #
-# C2 starts the `compute` service (and its Python worker) on each edge node.
-# scripts/03_run.sh starts `scheduler`, `benchmark` (and `dqn` for policies -1/-2)
-# as containers on the main board with per-run flags.
+# Deployed via C2 using apps/video_inference_dqn/app.json:
+#   Stage 0: compute (each board), plus mosquitto (mqtt) / dqn (policy -1/-2) on main
+#   Stage 1: scheduler (main), wired via FW_ENDPOINTS_COMPUTE
+#   Stage 2: benchmark (main, force-recreate), wired via FW_ENDPOINTS_SCHEDULER
 
 services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    network_mode: host
+    volumes:
+      - ${HOST_PROJECT_DIR:-../..}/apps/video_inference_dqn/scripts/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
   clientif:
     build:
       context: ../..
@@ -31,20 +38,34 @@ services:
     network_mode: host
     working_dir: /work
     volumes:
-      - .:/work
+      - ${HOST_PROJECT_DIR:-../..}/apps/video_inference_dqn:/work
       - /tmp:/tmp
-    command:
-      - service
-      - -node1-addr=127.0.0.1:9997
-      - -node2-addr=127.0.0.1:9995
-      - -node3-addr=127.0.0.1:9993
-      - -dqn-addr=http://127.0.0.1:5010
-      - -policy=-1
-      - -epsilon=0
-      - -epsilon-min=0
+    command: ["service"]
     environment:
-      - APP_ID=video_inference_dqn
-      - COMPONENT_ID=scheduler
+      APP_ID: video_inference_dqn
+      COMPONENT_ID: scheduler
+      CENTRAL_NATS_URL: ${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
+      NODE_ID: ${NODE_ID:-}
+      ADVERTISE_ADDR: ${ADVERTISE_ADDR:-}
+      FW_ENGINE_URL: ${FW_ENGINE_URL:-}
+      FW_MAIN_ADDR: ${FW_MAIN_ADDR:-}
+      FW_ENDPOINTS_COMPUTE: ${FW_ENDPOINTS_COMPUTE:-}
+      FW_NODES_COMPUTE: ${FW_NODES_COMPUTE:-}
+      RUN_ID: ${RUN_ID:-}
+      POLICY: ${POLICY:-13}
+      EPSILON: ${EPSILON:-0}
+      EPSILON_MIN: ${EPSILON_MIN:-0}
+      RL_EPSILON: ${RL_EPSILON:-0}
+      RL_MODEL: ${RL_MODEL:-}
+      META_MODEL: ${META_MODEL:-}
+      SLO_MS: ${SLO_MS:-100}
+      MAX_INFLIGHT: ${MAX_INFLIGHT:-32}
+      NO_FAILOVER: ${NO_FAILOVER:-}
+      TRANSPORT: ${TRANSPORT:-grpc}
+      MQTT_BROKER: ${MQTT_BROKER:-}
+      MQTT_PORT: ${MQTT_PORT:-1884}
+      MQTT_QOS: ${MQTT_QOS:-0}
+      DQN_ADDR: ${DQN_ADDR:-http://127.0.0.1:5010}
 
   benchmark:
     build:
@@ -53,11 +74,23 @@ services:
       args:
         SERVICE_NAME: benchmark
     network_mode: host
+    restart: "no"
     working_dir: /work
     volumes:
-      - .:/work
-    command:
-      - service
+      - ${HOST_PROJECT_DIR:-../..}/apps/video_inference_dqn:/work
+      - ${JPEG_DIR:-/tmp}:/dataset:ro
+    command: ["service"]
+    environment:
+      APP_ID: video_inference_dqn
+      COMPONENT_ID: benchmark
+      FW_ENGINE_URL: ${FW_ENGINE_URL:-}
+      FW_ENDPOINTS_SCHEDULER: ${FW_ENDPOINTS_SCHEDULER:-}
+      RUN_ID: ${RUN_ID:-}
+      STREAMS: ${STREAMS:-10}
+      FPS: ${FPS:-15}
+      DURATION: ${DURATION:-70}
+      WARMUP: ${WARMUP:-10}
+      JPEG_DIR: ${JPEG_DIR:+/dataset}
 
   dqn:
     build:
@@ -66,7 +99,7 @@ services:
     network_mode: host
     working_dir: /app
     volumes:
-      - .:/app/apps/video_inference_dqn
+      - ${HOST_PROJECT_DIR:-../..}/apps/video_inference_dqn:/app/apps/video_inference_dqn
     command: ["python3", "apps/video_inference_dqn/scheduler/dqn_service.py", "--eval"]
     environment:
       - DQN_EPSILON=0
@@ -87,6 +120,12 @@ services:
       CENTRAL_NATS_URL: ${CENTRAL_NATS_URL:-nats://10.42.1.100:4222}
       NODE_ID: ${NODE_ID:-}
       ADVERTISE_ADDR: ${ADVERTISE_ADDR:-}
+      FW_SLOT_NAME: ${FW_SLOT_NAME:-}
+      FW_MAIN_ADDR: ${FW_MAIN_ADDR:-}
+      TRANSPORT: ${TRANSPORT:-grpc}
+      MQTT_BROKER: ${MQTT_BROKER:-}
+      MQTT_PORT: ${MQTT_PORT:-1884}
+      MQTT_QOS: ${MQTT_QOS:-0}
     depends_on:
       - compute-py
 
