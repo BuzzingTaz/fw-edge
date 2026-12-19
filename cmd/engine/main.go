@@ -14,11 +14,24 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-var natsURL *string
+var (
+	natsURL      *string
+	appsDir      *string
+	advertiseURL *string
+)
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
 
 func init() {
 	godotenv.Load()
 	natsURL = flag.String("nats-url", "nats://localhost:4222", "Nats server URL for C2")
+	appsDir = flag.String("apps-dir", envOr("APPS_DIR", "apps"), "Directory containing <app_id>/app.json manifests")
+	advertiseURL = flag.String("advertise-url", os.Getenv("ENGINE_ADVERTISE_URL"), "HTTP base URL injected into deployed apps as FW_ENGINE_URL")
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
@@ -37,6 +50,8 @@ func main() {
 	defer nc.Close()
 
 	orchestrator := engine.NewOrchestrator(nc)
+	orchestrator.SetAppsDir(*appsDir)
+	orchestrator.SetAdvertiseURL(*advertiseURL)
 	if err := orchestrator.Start(ctx); err != nil {
 		slog.Error("Failed to start orchestrator", "err", err)
 		os.Exit(1)

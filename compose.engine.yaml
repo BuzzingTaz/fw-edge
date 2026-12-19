@@ -20,9 +20,13 @@ services:
     container_name: fw-engine
     environment:
       - NATS_URL=nats://central_nats:4222
+      - APPS_DIR=/apps
+      - ENGINE_ADVERTISE_URL=${ENGINE_ADVERTISE_URL:-http://10.42.1.100:8080}
     ports:
       - "8080:8080"
-    command: ["./service", "-nats-url", "nats://central_nats:4222"]
+    volumes:
+      - ./apps:/apps:ro
+    command: ["./service", "-nats-url", "nats://central_nats:4222", "-apps-dir", "/apps"]
     depends_on:
       - central_nats
     restart: unless-stopped
