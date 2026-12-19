@@ -8,14 +8,19 @@ import (
 )
 
 type DeployRequest struct {
-	AppID      string         `json:"app_id"`
-	Components []ComponentReq `json:"components"`
+	AppID      string            `json:"app_id"`
+	Components []ComponentReq    `json:"components"`
+	Config     map[string]string `json:"config,omitempty"`
+	Build      bool              `json:"build,omitempty"`
 }
 
 type ComponentReq struct {
-	Name      string `json:"name"`
-	Count     int    `json:"count"`
-	Placement string `json:"placement"` // any (default), main, each
+	Name          string            `json:"name"`
+	Count         int               `json:"count"`
+	Placement     string            `json:"placement"` // any (default), main, each
+	Config        map[string]string `json:"config,omitempty"`
+	ForceRecreate bool              `json:"force_recreate,omitempty"`
+	Build         bool              `json:"build,omitempty"`
 }
 
 // ReadyReport is the JSON body of GET /api/v1/ready.

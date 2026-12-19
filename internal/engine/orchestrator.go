@@ -325,15 +325,42 @@ func selectTargets(active map[string]*NodeState, placement string, count int) ([
 	return chosen, nil
 }
 
-func (o *Orchestrator) dispatch(appID, component string, nodes []string, kind pb.NodeCommand_Type) {
+type dispatchOpts struct {
+	config        map[string]string
+	forceRecreate bool
+	build         bool
+}
+
+func mergeConfig(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func buildNodeCommand(appID, component string, kind pb.NodeCommand_Type, opts dispatchOpts) *pb.NodeCommand {
+	return &pb.NodeCommand{
+		Type:          kind,
+		AppId:         appID,
+		Components:    []string{component},
+		Config:        opts.config,
+		ForceRecreate: opts.forceRecreate,
+		Build:         opts.build,
+	}
+}
+
+func (o *Orchestrator) dispatch(appID, component string, nodes []string, kind pb.NodeCommand_Type, opts dispatchOpts) {
+	cmd := buildNodeCommand(appID, component, kind, opts)
+	cmdData, _ := proto.Marshal(cmd)
 	for _, nodeID := range nodes {
 		slog.Info("Scheduling component", "app_id", appID, "component", component, "node_id", nodeID, "command", kind.String())
-		cmd := &pb.NodeCommand{
-			Type:       kind,
-			AppId:      appID,
-			Components: []string{component},
-		}
-		cmdData, _ := proto.Marshal(cmd)
 		topic := fmt.Sprintf("c2.node.%s.command", nodeID)
 		if err := o.nc.Publish(topic, cmdData); err != nil {
 			slog.Error("Failed to send command to node", "err", err, "node_id", nodeID)
@@ -362,6 +389,7 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 	type job struct {
 		name  string
 		nodes []string
+		opts  dispatchOpts
 	}
 	jobs := make([]job, 0, len(req.Components))
 	for _, compReq := range req.Components {
@@ -374,7 +402,15 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 			o.mu.RUnlock()
 			return fmt.Errorf("%s: %w", compReq.Name, err)
 		}
-		jobs = append(jobs, job{compReq.Name, nodes})
+		jobs = append(jobs, job{
+			name:  compReq.Name,
+			nodes: nodes,
+			opts: dispatchOpts{
+				config:        mergeConfig(req.Config, compReq.Config),
+				forceRecreate: compReq.ForceRecreate,
+				build:         req.Build || compReq.Build,
+			},
+		})
 	}
 	o.mu.RUnlock()
 
@@ -389,7 +425,7 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 	o.mu.Unlock()
 
 	for _, j := range jobs {
-		o.dispatch(req.AppID, j.name, j.nodes, kind)
+		o.dispatch(req.AppID, j.name, j.nodes, kind, j.opts)
 	}
 	return nil
 }
