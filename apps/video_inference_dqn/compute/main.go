@@ -760,6 +760,41 @@ func waitForPythonWorker() {
 	}
 }
 
+func applyEnvDefaults() {
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if !set["node-id"] {
+		if v := os.Getenv("FW_SLOT_NAME"); v != "" {
+			*nodeID = v
+		} else if v := os.Getenv("COMPUTE_NODE_ID"); v != "" {
+			*nodeID = v
+		}
+	}
+	if !set["mqtt-broker"] {
+		if v := strings.TrimSpace(os.Getenv("MQTT_BROKER")); v != "" {
+			*mqttBroker = v
+		} else if strings.EqualFold(strings.TrimSpace(os.Getenv("TRANSPORT")), "mqtt") {
+			host := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			mport := strings.TrimSpace(os.Getenv("MQTT_PORT"))
+			if mport == "" {
+				mport = "1884"
+			}
+			*mqttBroker = fmt.Sprintf("tcp://%s:%s", host, mport)
+		}
+	}
+	if !set["mqtt-qos"] {
+		if v := strings.TrimSpace(os.Getenv("MQTT_QOS")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*mqttQoS = n
+			}
+		}
+	}
+}
+
 func registerWithEngine() {
 	natsURL := os.Getenv("CENTRAL_NATS_URL")
 	if natsURL == "" {
@@ -785,23 +820,35 @@ func registerWithEngine() {
 	}
 	endpoint := fmt.Sprintf("%s:%d", advertise, *port)
 
+	var nc *nats.Conn
+	for {
+		var err error
+		nc, err = nats.Connect(
+			natsURL,
+			nats.Name(fmt.Sprintf("%s-%s-%s", appID, componentID, id)),
+			nats.RetryOnFailedConnect(true),
+			nats.ReconnectWait(2*time.Second),
+			nats.MaxReconnects(-1),
+		)
+		if err == nil {
+			break
+		}
+		log.Printf("engine registration: nats connect: %v", err)
+		time.Sleep(2 * time.Second)
+	}
+	defer nc.Close()
+
+	req := &epb.AppRegistrationRequest{
+		AppId:       appID,
+		ComponentId: componentID,
+		NodeId:      id,
+		Endpoint:    endpoint,
+	}
+	data, _ := proto.Marshal(req)
+
 	logged := false
 	for {
-		nc, err := nats.Connect(natsURL)
-		if err != nil {
-			log.Printf("engine registration: nats connect: %v", err)
-			time.Sleep(2 * time.Second)
-			continue
-		}
-		req := &epb.AppRegistrationRequest{
-			AppId:       appID,
-			ComponentId: componentID,
-			NodeId:      id,
-			Endpoint:    endpoint,
-		}
-		data, _ := proto.Marshal(req)
 		msg, err := nc.Request("c2.engine.app_register", data, 2*time.Second)
-		nc.Close()
 		if err != nil {
 			log.Printf("engine registration: %v", err)
 			logged = false
@@ -825,6 +872,7 @@ func registerWithEngine() {
 
 func main() {
 	flag.Parse()
+	applyEnvDefaults()
 
 	go startComputeGRPCServer()
 	go startSchedulerGRPCServer()

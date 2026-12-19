@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,8 +21,10 @@ import (
 
 	"github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/internal/scheduler"
 	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
+	epb "github.com/BuzzingTaz/fw-edge-apps/proto"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/gorilla/websocket"
+	"github.com/nats-io/nats.go"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
@@ -519,18 +522,298 @@ func init() {
 	slog.SetDefault(logger)
 }
 
+func resolvePolicyPreset(policy int, rlModel, metaModel string) (int, string, string) {
+	switch policy {
+	case -2:
+		return -1, rlModel, metaModel
+	case 8:
+		if rlModel == "" {
+			rlModel = "rl/ddqn_policy.json"
+		}
+		return 8, rlModel, metaModel
+	case 9:
+		if rlModel == "" {
+			rlModel = "rl/dqn_policy.json"
+		}
+		return 8, rlModel, metaModel
+	case 10:
+		if metaModel == "" {
+			metaModel = "rl/meta_ddqn_policy.json"
+		}
+		return 10, rlModel, metaModel
+	case 11:
+		if metaModel == "" {
+			metaModel = "rl/meta_dqn_policy.json"
+		}
+		return 10, rlModel, metaModel
+	case 12:
+		if metaModel == "" {
+			metaModel = "rl/meta_ddqn_power.json"
+		}
+		return 12, rlModel, metaModel
+	case 13:
+		if metaModel == "" {
+			metaModel = "rl/meta_ddqn_power.json"
+		}
+		return 10, rlModel, metaModel
+	case 14:
+		if metaModel == "" {
+			metaModel = "rl/meta_dqn_power.json"
+		}
+		return 10, rlModel, metaModel
+	default:
+		return policy, rlModel, metaModel
+	}
+}
+
+func parseEndpointList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if ep := strings.TrimSpace(part); ep != "" {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+func applySchedulerEnvDefaults() (string, []string, map[string]string) {
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if !set["policy"] {
+		if v := strings.TrimSpace(os.Getenv("POLICY")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*forcedPolicyFlag = n
+			}
+		}
+	}
+	if !set["transport"] {
+		if v := strings.TrimSpace(os.Getenv("TRANSPORT")); v != "" {
+			*transportFlag = strings.ToLower(v)
+		}
+	}
+	if !set["mqtt-broker"] {
+		if v := strings.TrimSpace(os.Getenv("MQTT_BROKER")); v != "" {
+			*mqttBrokerFlag = v
+		} else if *transportFlag == "mqtt" {
+			host := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			mport := strings.TrimSpace(os.Getenv("MQTT_PORT"))
+			if mport == "" {
+				mport = "1884"
+			}
+			*mqttBrokerFlag = fmt.Sprintf("tcp://%s:%s", host, mport)
+		}
+	}
+	if !set["mqtt-qos"] {
+		if v := strings.TrimSpace(os.Getenv("MQTT_QOS")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*mqttQoSFlag = n
+			}
+		}
+	}
+	if !set["dqn-addr"] {
+		if v := strings.TrimSpace(os.Getenv("DQN_ADDR")); v != "" {
+			*dqnAddr = v
+		}
+	}
+	if !set["epsilon"] {
+		if v := strings.TrimSpace(os.Getenv("EPSILON")); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				*epsilonFlag = f
+			}
+		}
+	}
+	if !set["epsilon-min"] {
+		if v := strings.TrimSpace(os.Getenv("EPSILON_MIN")); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				*epsilonMinFlag = f
+			}
+		}
+	}
+	if !set["rl-model"] {
+		if v := strings.TrimSpace(os.Getenv("RL_MODEL")); v != "" {
+			*rlModelFlag = v
+		}
+	}
+	if !set["meta-model"] {
+		if v := strings.TrimSpace(os.Getenv("META_MODEL")); v != "" {
+			*metaModelFlag = v
+		}
+	}
+	if !set["rl-epsilon"] {
+		if v := strings.TrimSpace(os.Getenv("RL_EPSILON")); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				*rlEpsilonFlag = f
+			}
+		}
+	}
+	if !set["slo-ms"] {
+		if v := strings.TrimSpace(os.Getenv("SLO_MS")); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				*sloFlag = f
+			}
+		}
+	}
+	if !set["max-inflight"] {
+		if v := strings.TrimSpace(os.Getenv("MAX_INFLIGHT")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*maxInFlightFlag = n
+			}
+		}
+	}
+	if !set["no-failover"] {
+		if v := strings.TrimSpace(os.Getenv("NO_FAILOVER")); v == "1" || strings.EqualFold(v, "true") {
+			*noFailoverFlag = true
+		}
+	}
+
+	*forcedPolicyFlag, *rlModelFlag, *metaModelFlag = resolvePolicyPreset(*forcedPolicyFlag, *rlModelFlag, *metaModelFlag)
+
+	var dynNodes []string
+	var dynAddrs map[string]string
+	if !set["node1-addr"] && !set["node2-addr"] && !set["node3-addr"] {
+		if eps := parseEndpointList(os.Getenv("FW_ENDPOINTS_COMPUTE")); len(eps) > 0 {
+			dynNodes = make([]string, len(eps))
+			dynAddrs = make(map[string]string, len(eps))
+			for i, ep := range eps {
+				name := fmt.Sprintf("node%d", i+1)
+				dynNodes[i] = name
+				dynAddrs[name] = ep
+			}
+		}
+	}
+
+	metricsPath := "scheduler_metrics.csv"
+	if runID := strings.TrimSpace(os.Getenv("RUN_ID")); runID != "" {
+		outDir := filepath.Join("results", runID)
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			slog.Error("Failed to create run output directory", "dir", outDir, "err", err)
+		} else {
+			metricsPath = filepath.Join(outDir, "scheduler_metrics.csv")
+			if !set["decisions"] && *decisionsFlag != "" {
+				*decisionsFlag = filepath.Join(outDir, filepath.Base(*decisionsFlag))
+			}
+			if !set["frame-stages"] && *frameStagesFlag != "" {
+				*frameStagesFlag = filepath.Join(outDir, filepath.Base(*frameStagesFlag))
+			}
+		}
+	}
+
+	return metricsPath, dynNodes, dynAddrs
+}
+
+func registerSchedulerWithEngine(ctx context.Context, listenPort string) {
+	natsURL := strings.TrimSpace(os.Getenv("CENTRAL_NATS_URL"))
+	if natsURL == "" {
+		return
+	}
+	advertise := strings.TrimSpace(os.Getenv("ADVERTISE_ADDR"))
+	if advertise == "" {
+		slog.Warn("CENTRAL_NATS_URL is set but ADVERTISE_ADDR is empty; scheduler will not register")
+		return
+	}
+	appID := strings.TrimSpace(os.Getenv("APP_ID"))
+	if appID == "" {
+		appID = "video_inference_dqn"
+	}
+	componentID := strings.TrimSpace(os.Getenv("COMPONENT_ID"))
+	if componentID == "" {
+		componentID = "scheduler"
+	}
+	id := strings.TrimSpace(os.Getenv("NODE_ID"))
+	if id == "" {
+		id, _ = os.Hostname()
+	}
+	endpoint := net.JoinHostPort(advertise, listenPort)
+
+	var nc *nats.Conn
+	for {
+		var err error
+		nc, err = nats.Connect(
+			natsURL,
+			nats.Name(fmt.Sprintf("%s-%s-%s", appID, componentID, id)),
+			nats.RetryOnFailedConnect(true),
+			nats.ReconnectWait(2*time.Second),
+			nats.MaxReconnects(-1),
+		)
+		if err == nil {
+			break
+		}
+		slog.Warn("engine registration: nats connect failed", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+	defer nc.Close()
+
+	req := &epb.AppRegistrationRequest{
+		AppId:       appID,
+		ComponentId: componentID,
+		NodeId:      id,
+		Endpoint:    endpoint,
+	}
+	data, _ := proto.Marshal(req)
+
+	logged := false
+	for {
+		msg, err := nc.Request("c2.engine.app_register", data, 2*time.Second)
+		if err != nil {
+			slog.Warn("engine registration failed", "err", err)
+			logged = false
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+		var resp epb.AppRegistrationResponse
+		if err := proto.Unmarshal(msg.Data, &resp); err != nil || !resp.Success {
+			slog.Warn("engine registration rejected", "err", err)
+			logged = false
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+		if !logged {
+			slog.Info("Registered scheduler with engine", "node_id", id, "endpoint", endpoint)
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}
+
 func main() {
 	flag.Parse()
+	metricsCSVPath, dynNodes, dynAddrs := applySchedulerEnvDefaults()
 
-	// Configure node addresses from flags
-	nodes := []string{"node1", "node2"}
-	nodeAddrs["node1"] = *node1Addr
-	nodeAddrs["node2"] = *node2Addr
-	if *node3Addr != "" && *node3Addr != "none" && *node3Addr != "disabled" {
-		nodes = append(nodes, "node3")
-		nodeAddrs["node3"] = *node3Addr
+	// Configure node addresses from FW_ENDPOINTS_COMPUTE or CLI flags.
+	var nodes []string
+	if len(dynNodes) > 0 {
+		nodes = dynNodes
+		nodeAddrs = dynAddrs
 	} else {
-		delete(nodeAddrs, "node3")
+		nodes = []string{"node1", "node2"}
+		nodeAddrs["node1"] = *node1Addr
+		nodeAddrs["node2"] = *node2Addr
+		if *node3Addr != "" && *node3Addr != "none" && *node3Addr != "disabled" {
+			nodes = append(nodes, "node3")
+			nodeAddrs["node3"] = *node3Addr
+		} else {
+			delete(nodeAddrs, "node3")
+		}
 	}
 
 	winConfig := scheduler.WindowConfig{
@@ -595,7 +878,7 @@ func main() {
 	}()
 
 	var err error
-	csvFile, err = os.OpenFile("scheduler_metrics.csv", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	csvFile, err = os.OpenFile(metricsCSVPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		slog.Error("Failed to open metrics CSV file", "err", err)
 	} else {
@@ -885,12 +1168,22 @@ func main() {
 		}
 	}), &http2.Server{})
 
-	slog.Info("Server starting (multiplexing gRPC + WebSocket)", "port", *schedulerPort)
+	lis, err := net.Listen("tcp", *schedulerPort)
+	if err != nil {
+		slog.Error("Failed to listen", "port", *schedulerPort, "err", err)
+		os.Exit(1)
+	}
+	slog.Info("Server starting (multiplexing gRPC + WebSocket)", "addr", lis.Addr().String())
 	go func() {
-		if err := http.ListenAndServe(*schedulerPort, mainHandler); err != nil {
+		if err := http.Serve(lis, mainHandler); err != nil {
 			slog.Error("Failed to start server", "err", err)
 		}
 	}()
+
+	_, listenPort, _ := net.SplitHostPort(lis.Addr().String())
+	regCtx, regCancel := context.WithCancel(context.Background())
+	defer regCancel()
+	go registerSchedulerWithEngine(regCtx, listenPort)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

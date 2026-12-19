@@ -40,17 +40,18 @@ type Config struct {
 }
 
 var (
-	configPath   = flag.String("config", "benchmark_config.json", "Path to benchmark config file")
-	duration     = flag.Int("duration", 60, "Benchmark duration in seconds")
-	fps          = flag.Float64("fps", 30.0, "Target FPS per stream (e.g. 4.0 for 80 FPS total across 20 streams)")
-	numStreams   = flag.Int("streams", 0, "Number of concurrent streams (0 = all streams in config; >len(config) clones entries)")
-	warmup       = flag.Int("warmup", 10, "Seconds at start excluded from percentile statistics")
-	perFrameCSV  = flag.String("out", "", "Optional per-frame CSV path (stream_id,send_ms,recv_ms,e2e_ms,in_window)")
-	summaryPath  = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
-	jitterStart  = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
-	jpegDir      = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
-	engineURL    = flag.String("engine-url", os.Getenv("ENGINE_URL"), "C2 engine base URL. When set, the duration clock starts only after every deployed compute node answers")
-	readyTimeout = flag.Duration("ready-timeout", 10*time.Minute, "How long to wait for edge containers before giving up")
+	configPath    = flag.String("config", "benchmark_config.json", "Path to benchmark config file")
+	schedulerAddr = flag.String("scheduler-addr", "", "Scheduler gRPC address override (or FW_ENDPOINTS_SCHEDULER / SCHEDULER_ADDR env)")
+	duration      = flag.Int("duration", 60, "Benchmark duration in seconds")
+	fps           = flag.Float64("fps", 30.0, "Target FPS per stream (e.g. 4.0 for 80 FPS total across 20 streams)")
+	numStreams    = flag.Int("streams", 0, "Number of concurrent streams (0 = all streams in config; >len(config) clones entries)")
+	warmup        = flag.Int("warmup", 10, "Seconds at start excluded from percentile statistics")
+	perFrameCSV   = flag.String("out", "", "Optional per-frame CSV path (stream_id,send_ms,recv_ms,e2e_ms,in_window)")
+	summaryPath   = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
+	jitterStart   = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
+	jpegDir       = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
+	engineURL     = flag.String("engine-url", os.Getenv("ENGINE_URL"), "C2 engine base URL. When set, the duration clock starts only after every deployed compute node answers")
+	readyTimeout  = flag.Duration("ready-timeout", 10*time.Minute, "How long to wait for edge containers before giving up")
 )
 
 // Per-frame latency samples (only frames sent after warmup)
@@ -255,7 +256,7 @@ func waitForEdge() error {
 
 func fetchReady(client *http.Client, base string) (readyReport, error) {
 	var rep readyReport
-	resp, err := client.Get(base + "/api/v1/ready?app_id=video_inference_dqn")
+	resp, err := client.Get(base + "/api/v1/ready?app_id=video_inference_dqn&component=compute")
 	if err != nil {
 		return rep, err
 	}
@@ -291,35 +292,117 @@ func endpointsAnswer(client *http.Client, endpoints []string) bool {
 	return true
 }
 
+func firstEndpoint(raw string) string {
+	for _, part := range strings.Split(raw, ",") {
+		if ep := strings.TrimSpace(part); ep != "" {
+			return ep
+		}
+	}
+	return ""
+}
+
+func applyBenchmarkEnvDefaults() {
+	set := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	if !set["scheduler-addr"] {
+		if ep := firstEndpoint(os.Getenv("FW_ENDPOINTS_SCHEDULER")); ep != "" {
+			*schedulerAddr = ep
+		} else if ep := strings.TrimSpace(os.Getenv("SCHEDULER_ADDR")); ep != "" {
+			*schedulerAddr = ep
+		}
+	}
+	if !set["engine-url"] && strings.TrimSpace(*engineURL) == "" {
+		if v := strings.TrimSpace(os.Getenv("FW_ENGINE_URL")); v != "" {
+			*engineURL = v
+		}
+	}
+	if !set["streams"] {
+		if v := strings.TrimSpace(os.Getenv("STREAMS")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*numStreams = n
+			}
+		}
+	}
+	if !set["fps"] {
+		if v := strings.TrimSpace(os.Getenv("FPS")); v != "" {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				*fps = f
+			}
+		}
+	}
+	if !set["duration"] {
+		if v := strings.TrimSpace(os.Getenv("DURATION")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*duration = n
+			}
+		}
+	}
+	if !set["warmup"] {
+		if v := strings.TrimSpace(os.Getenv("WARMUP")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				*warmup = n
+			}
+		}
+	}
+	if !set["jpeg-dir"] {
+		if v := strings.TrimSpace(os.Getenv("JPEG_DIR")); v != "" {
+			*jpegDir = v
+		}
+	}
+	if runID := strings.TrimSpace(os.Getenv("RUN_ID")); runID != "" {
+		outDir := filepath.Join("results", runID)
+		if !set["out"] && *perFrameCSV == "" {
+			*perFrameCSV = filepath.Join(outDir, "frames.csv")
+		}
+		if !set["summary"] && *summaryPath == "" {
+			*summaryPath = filepath.Join(outDir, "summary.json")
+		}
+	}
+}
+
+func dialScheduler(addr string, timeout time.Duration) (*grpc.ClientConn, error) {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := grpc.DialContext(ctx, addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithBlock(),
+		)
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("failed to connect to scheduler %s after %s: %w", addr, timeout, lastErr)
+		}
+		log.Printf("waiting for scheduler at %s: %v", addr, err)
+		time.Sleep(1 * time.Second)
+	}
+}
+
 func main() {
 	flag.Parse()
+	applyBenchmarkEnvDefaults()
 
-	// Load configuration
-	data, err := os.ReadFile(*configPath)
-	if err != nil {
+	// Load configuration (optional when scheduler address and stream count are provided via flags/env).
+	var conf Config
+	if data, err := os.ReadFile(*configPath); err == nil {
+		if err := json.Unmarshal(data, &conf); err != nil {
+			log.Fatalf("Failed to parse config JSON: %v", err)
+		}
+	} else if *schedulerAddr == "" || *numStreams <= 0 {
 		log.Fatalf("Failed to read config file: %v", err)
 	}
 
-	var conf Config
-	if err := json.Unmarshal(data, &conf); err != nil {
-		log.Fatalf("Failed to parse config JSON: %v", err)
+	if *schedulerAddr != "" {
+		conf.SchedulerAddr = *schedulerAddr
 	}
-
-	log.Printf("Starting benchmark dials to %s with %d streams...", conf.SchedulerAddr, len(conf.Streams))
-
-	// Establish global gRPC connection
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	conn, err := grpc.DialContext(ctx, conf.SchedulerAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithBlock(),
-	)
-	cancel()
-	if err != nil {
-		log.Fatalf("Failed to connect to scheduler gRPC server: %v", err)
+	if conf.SchedulerAddr == "" {
+		log.Fatalf("scheduler address is empty (set benchmark_config.json, -scheduler-addr, or FW_ENDPOINTS_SCHEDULER)")
 	}
-	defer conn.Close()
-
-	client := pb.NewSchedulerStreamClient(conn)
 
 	// Frames: real JPEGs from -jpeg-dir if given, else one pre-generated synthetic frame.
 	// If -jpeg-dir contains sub-folders (one per video), stream k plays sub-folder k (mod count),
@@ -364,21 +447,39 @@ func main() {
 		log.Printf("Using synthetic mock JPEG payload size: %d bytes", len(mockJPEG))
 	}
 
-	// Select N streams (clone config entries if N exceeds config length)
+	// Select N streams (clone config entries if N exceeds config length, or synthesize when config had none).
 	streams := conf.Streams
-	if *numStreams > 0 && len(conf.Streams) > 0 {
+	if *numStreams > 0 {
 		streams = make([]StreamConfig, 0, *numStreams)
 		for i := 0; i < *numStreams; i++ {
-			sc := conf.Streams[i%len(conf.Streams)]
-			if i >= len(conf.Streams) {
-				sc.StreamID = fmt.Sprintf("%s-c%d", sc.StreamID, i)
+			if len(conf.Streams) > 0 {
+				sc := conf.Streams[i%len(conf.Streams)]
+				if i >= len(conf.Streams) {
+					sc.StreamID = fmt.Sprintf("%s-c%d", sc.StreamID, i)
+				}
+				streams = append(streams, sc)
+			} else {
+				streams = append(streams, StreamConfig{
+					StreamID:     fmt.Sprintf("stream-%02d", i+1),
+					VideoPath:    "mock",
+					AssignedNode: "dqn",
+				})
 			}
-			streams = append(streams, sc)
 		}
 	}
+
 	if err := waitForEdge(); err != nil {
 		log.Fatalf("Edge resources not online: %v", err)
 	}
+
+	log.Printf("Connecting benchmark to scheduler at %s with %d streams...", conf.SchedulerAddr, len(streams))
+	conn, err := dialScheduler(conf.SchedulerAddr, *readyTimeout)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	defer conn.Close()
+
+	client := pb.NewSchedulerStreamClient(conn)
 
 	log.Printf("Running %d streams at %.1f fps each for %ds (warmup %ds excluded from stats)", len(streams), *fps, *duration, *warmup)
 	runStartMs = time.Now().UnixMilli()
@@ -453,6 +554,9 @@ func writeResults(nStreams int) {
 	defer samplesMu.Unlock()
 
 	if *perFrameCSV != "" {
+		if err := os.MkdirAll(filepath.Dir(*perFrameCSV), 0755); err != nil {
+			log.Printf("could not create dir for %s: %v", *perFrameCSV, err)
+		}
 		if f, err := os.Create(*perFrameCSV); err == nil {
 			var b strings.Builder
 			b.WriteString("stream_id,send_ms,recv_ms,e2e_ms,in_window\n")
@@ -505,6 +609,9 @@ func writeResults(nStreams int) {
 	js, _ := json.MarshalIndent(sum, "", "  ")
 	fmt.Printf("[SUMMARY] %s\n", string(js))
 	if *summaryPath != "" {
+		if err := os.MkdirAll(filepath.Dir(*summaryPath), 0755); err != nil {
+			log.Printf("could not create dir for %s: %v", *summaryPath, err)
+		}
 		os.WriteFile(*summaryPath, js, 0644)
 	}
 }
