@@ -35,7 +35,15 @@ type Orchestrator struct {
 	nodes     map[string]*NodeState
 	apps      map[string][]string // AppID -> NodeIDs running it
 	endpoints []ComponentEndpoint
+	desired   []desiredTarget
 	nc        *nats.Conn
+}
+
+// desiredTarget is one node a deploy asked to run a component on.
+type desiredTarget struct {
+	AppID     string
+	Component string
+	NodeID    string
 }
 
 func NewOrchestrator(nc *nats.Conn) *Orchestrator {
@@ -80,16 +88,12 @@ func (o *Orchestrator) handleRegister(msg *nats.Msg) {
 	}
 
 	o.mu.Lock()
-	o.nodes[req.NodeId] = &NodeState{
-		NodeID:        req.NodeId,
-		Hostname:      req.Hostname,
-		Role:          req.Role,
-		AdvertiseAddr: req.AdvertiseAddr,
-		LastSeen:      time.Now(),
-	}
+	changed := o.registerNodeLocked(&req)
 	o.mu.Unlock()
 
-	slog.Info("Node registered", "node_id", req.NodeId, "hostname", req.Hostname, "role", req.Role, "advertise", req.AdvertiseAddr)
+	if changed {
+		slog.Info("Node registered", "node_id", req.NodeId, "hostname", req.Hostname, "role", req.Role, "advertise", req.AdvertiseAddr)
+	}
 
 	// Send ack
 	resp := &pb.RegisterNodeResponse{
@@ -100,6 +104,58 @@ func (o *Orchestrator) handleRegister(msg *nats.Msg) {
 	if msg.Reply != "" {
 		_ = msg.Respond(respData)
 	}
+}
+
+// registerNodeLocked records a node registration and drops any stale entry that
+// previously owned the same AdvertiseAddr (e.g. a recreated container with a new ID).
+// Returns true if the node is new or its metadata changed.
+func (o *Orchestrator) registerNodeLocked(req *pb.RegisterNodeRequest) bool {
+	if req.AdvertiseAddr != "" {
+		var replacedIDs []string
+		for id, existing := range o.nodes {
+			if id != req.NodeId && existing.AdvertiseAddr == req.AdvertiseAddr {
+				replacedIDs = append(replacedIDs, id)
+				delete(o.nodes, id)
+			}
+		}
+		if len(replacedIDs) > 0 {
+			drop := make(map[string]bool, len(replacedIDs))
+			for _, id := range replacedIDs {
+				drop[id] = true
+			}
+			eps := o.endpoints[:0]
+			for _, ep := range o.endpoints {
+				if !drop[ep.NodeID] {
+					eps = append(eps, ep)
+				}
+			}
+			o.endpoints = eps
+
+			des := o.desired[:0]
+			for _, d := range o.desired {
+				if !drop[d.NodeID] {
+					des = append(des, d)
+				}
+			}
+			o.desired = des
+		}
+	}
+	if existing, ok := o.nodes[req.NodeId]; ok {
+		changed := existing.Hostname != req.Hostname || existing.Role != req.Role || existing.AdvertiseAddr != req.AdvertiseAddr
+		existing.Hostname = req.Hostname
+		existing.Role = req.Role
+		existing.AdvertiseAddr = req.AdvertiseAddr
+		existing.LastSeen = time.Now()
+		return changed
+	}
+	o.nodes[req.NodeId] = &NodeState{
+		NodeID:        req.NodeId,
+		Hostname:      req.Hostname,
+		Role:          req.Role,
+		AdvertiseAddr: req.AdvertiseAddr,
+		LastSeen:      time.Now(),
+	}
+	return true
 }
 
 func (o *Orchestrator) handleStatus(msg *nats.Msg) {
@@ -144,23 +200,10 @@ func (o *Orchestrator) handleAppRegistration(msg *nats.Msg) {
 	}
 
 	o.mu.Lock()
-	replaced := false
-	for i, ep := range o.endpoints {
-		if ep.AppID == req.AppId && ep.ComponentID == req.ComponentId && ep.NodeID == req.NodeId {
-			o.endpoints[i].Endpoint = req.Endpoint
-			replaced = true
-			break
-		}
+	changed := o.registerAppLocked(&req)
+	if changed {
+		slog.Info("App component registered", "app_id", req.AppId, "component_id", req.ComponentId, "node_id", req.NodeId, "endpoint", req.Endpoint)
 	}
-	if !replaced {
-		o.endpoints = append(o.endpoints, ComponentEndpoint{
-			AppID:       req.AppId,
-			ComponentID: req.ComponentId,
-			NodeID:      req.NodeId,
-			Endpoint:    req.Endpoint,
-		})
-	}
-	slog.Info("App component registered", "app_id", req.AppId, "component_id", req.ComponentId, "node_id", req.NodeId, "endpoint", req.Endpoint)
 	o.mu.Unlock()
 
 	// Send ack
@@ -169,6 +212,30 @@ func (o *Orchestrator) handleAppRegistration(msg *nats.Msg) {
 	if msg.Reply != "" {
 		_ = msg.Respond(respData)
 	}
+}
+
+func (o *Orchestrator) registerAppLocked(req *pb.AppRegistrationRequest) bool {
+	unchanged := false
+	kept := o.endpoints[:0]
+	for _, ep := range o.endpoints {
+		sameNode := ep.AppID == req.AppId && ep.ComponentID == req.ComponentId && ep.NodeID == req.NodeId
+		sameEndpoint := req.Endpoint != "" && ep.AppID == req.AppId && ep.ComponentID == req.ComponentId && ep.Endpoint == req.Endpoint
+		if sameNode && ep.Endpoint == req.Endpoint {
+			unchanged = true
+			continue
+		}
+		if sameNode || sameEndpoint {
+			continue
+		}
+		kept = append(kept, ep)
+	}
+	o.endpoints = append(kept, ComponentEndpoint{
+		AppID:       req.AppId,
+		ComponentID: req.ComponentId,
+		NodeID:      req.NodeId,
+		Endpoint:    req.Endpoint,
+	})
+	return !unchanged
 }
 
 func (o *Orchestrator) activeNodes() map[string]*NodeState {
@@ -286,13 +353,17 @@ func (o *Orchestrator) StopApp(req DeployRequest) error {
 
 func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error {
 	o.mu.RLock()
-	defer o.mu.RUnlock()
-
 	active := o.activeNodes()
 	if len(active) == 0 {
+		o.mu.RUnlock()
 		return fmt.Errorf("no active nodes available to deploy app")
 	}
 
+	type job struct {
+		name  string
+		nodes []string
+	}
+	jobs := make([]job, 0, len(req.Components))
 	for _, compReq := range req.Components {
 		placement := compReq.Placement
 		if placement == "" {
@@ -300,20 +371,103 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 		}
 		nodes, err := selectTargets(active, placement, compReq.Count)
 		if err != nil {
+			o.mu.RUnlock()
 			return fmt.Errorf("%s: %w", compReq.Name, err)
 		}
-		o.dispatch(req.AppID, compReq.Name, nodes, kind)
+		jobs = append(jobs, job{compReq.Name, nodes})
+	}
+	o.mu.RUnlock()
+
+	o.mu.Lock()
+	for _, j := range jobs {
+		if kind == pb.NodeCommand_STOP_APP {
+			o.clearDesired(req.AppID, j.name, j.nodes)
+		} else {
+			o.setDesired(req.AppID, j.name, j.nodes)
+		}
+	}
+	o.mu.Unlock()
+
+	for _, j := range jobs {
+		o.dispatch(req.AppID, j.name, j.nodes, kind)
 	}
 	return nil
 }
 
-// Nodes returns a snapshot of registered nodes and the component endpoints they published.
+func (o *Orchestrator) setDesired(appID, component string, nodes []string) {
+	kept := o.desired[:0]
+	for _, d := range o.desired {
+		if d.AppID == appID && d.Component == component {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	o.desired = kept
+	for _, id := range nodes {
+		o.desired = append(o.desired, desiredTarget{AppID: appID, Component: component, NodeID: id})
+	}
+}
+
+func (o *Orchestrator) clearDesired(appID, component string, nodes []string) {
+	drop := make(map[string]bool, len(nodes))
+	for _, id := range nodes {
+		drop[id] = true
+	}
+	kept := o.desired[:0]
+	for _, d := range o.desired {
+		if d.AppID == appID && d.Component == component && drop[d.NodeID] {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	o.desired = kept
+	eps := o.endpoints[:0]
+	for _, ep := range o.endpoints {
+		if ep.AppID == appID && ep.ComponentID == component && drop[ep.NodeID] {
+			continue
+		}
+		eps = append(eps, ep)
+	}
+	o.endpoints = eps
+}
+
+// Ready reports whether every node from the latest deploy has registered an endpoint.
+func (o *Orchestrator) Ready(appID string) ReadyReport {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	report := ReadyReport{}
+	for _, d := range o.desired {
+		if appID != "" && d.AppID != appID {
+			continue
+		}
+		report.Expected++
+		var endpoint string
+		for _, ep := range o.endpoints {
+			if ep.AppID == d.AppID && ep.ComponentID == d.Component && ep.NodeID == d.NodeID && ep.Endpoint != "" {
+				endpoint = ep.Endpoint
+				break
+			}
+		}
+		if endpoint == "" {
+			report.Pending = append(report.Pending, d.NodeID)
+			continue
+		}
+		report.Online++
+		report.Endpoints = append(report.Endpoints, endpoint)
+	}
+	report.Ready = report.Expected > 0 && report.Online == report.Expected
+	return report
+}
+
+// Nodes returns a snapshot of currently active nodes and the component endpoints they published.
 func (o *Orchestrator) Nodes() []NodeView {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
 
-	views := make([]NodeView, 0, len(o.nodes))
-	for _, node := range o.nodes {
+	active := o.activeNodes()
+	views := make([]NodeView, 0, len(active))
+	for _, node := range active {
 		view := NodeView{
 			NodeID:        node.NodeID,
 			Role:          node.Role,
