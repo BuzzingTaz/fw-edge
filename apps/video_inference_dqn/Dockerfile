@@ -1,4 +1,4 @@
-# Builds one Go process from this app: clientif, scheduler, or compute.
+# Builds one Go process from this app: clientif, scheduler, compute, or benchmark.
 
 FROM golang:1.27-alpine AS builder
 
@@ -32,8 +32,8 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/service ./apps/video_inference_dqn
 
 FROM alpine:latest
 
-WORKDIR /root/
+WORKDIR /app
 
-COPY --from=builder /bin/service .
+COPY --from=builder /bin/service /usr/local/bin/service
 
-CMD ["./service"]
+CMD ["service"]

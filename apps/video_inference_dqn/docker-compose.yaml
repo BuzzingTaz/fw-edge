@@ -2,8 +2,8 @@
 # Host networking matches the ports the scheduler and compute processes dial.
 #
 # C2 starts the `compute` service (and its Python worker) on each edge node.
-# The scheduler and the load generator stay on the main board and are started
-# by scripts/03_run.sh, so a new policy does not need a new image.
+# scripts/03_run.sh starts `scheduler`, `benchmark` (and `dqn` for policies -1/-2)
+# as containers on the main board with per-run flags.
 
 services:
   clientif:
@@ -14,7 +14,7 @@ services:
         SERVICE_NAME: clientif
     network_mode: host
     command:
-      - ./service
+      - service
       - -use-grpc=true
       - -scheduler-grpc=127.0.0.1:9998
       - -scheduler-url=ws://127.0.0.1:9998
@@ -29,8 +29,12 @@ services:
       args:
         SERVICE_NAME: scheduler
     network_mode: host
+    working_dir: /work
+    volumes:
+      - .:/work
+      - /tmp:/tmp
     command:
-      - ./service
+      - service
       - -node1-addr=127.0.0.1:9997
       - -node2-addr=127.0.0.1:9995
       - -node3-addr=127.0.0.1:9993
@@ -41,8 +45,19 @@ services:
     environment:
       - APP_ID=video_inference_dqn
       - COMPONENT_ID=scheduler
-    depends_on:
-      - dqn
+
+  benchmark:
+    build:
+      context: ../..
+      dockerfile: apps/video_inference_dqn/Dockerfile
+      args:
+        SERVICE_NAME: benchmark
+    network_mode: host
+    working_dir: /work
+    volumes:
+      - .:/work
+    command:
+      - service
 
   dqn:
     build:
@@ -50,6 +65,8 @@ services:
       dockerfile: apps/video_inference_dqn/Dockerfile.python
     network_mode: host
     working_dir: /app
+    volumes:
+      - .:/app/apps/video_inference_dqn
     command: ["python3", "apps/video_inference_dqn/scheduler/dqn_service.py", "--eval"]
     environment:
       - DQN_EPSILON=0
@@ -63,7 +80,7 @@ services:
       args:
         SERVICE_NAME: compute
     network_mode: host
-    command: ["./service", "-port=9997", "-udp-port=5000", "-tracker-port=5005"]
+    command: ["service", "-port=9997", "-udp-port=5000", "-tracker-port=5005"]
     environment:
       APP_ID: video_inference_dqn
       COMPONENT_ID: compute
