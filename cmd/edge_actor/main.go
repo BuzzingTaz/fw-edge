@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
@@ -174,9 +175,35 @@ func handleCommand(msg *nats.Msg) {
 	}
 }
 
+func validRunID(id string) bool {
+	return id != "" && !strings.Contains(id, "/") && !strings.Contains(id, "\\") && id != "." && id != ".."
+}
+
+func writeRunConfig(appDir string, config map[string]string) error {
+	raw := config["FW_RUN_CONFIG_JSON"]
+	runID := strings.TrimSpace(config["RUN_ID"])
+	if raw == "" || !validRunID(runID) {
+		return nil
+	}
+	outDir := filepath.Join(appDir, "results", runID)
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		return fmt.Errorf("create run results dir %s: %w", outDir, err)
+	}
+	outPath := filepath.Join(outDir, "run_config.json")
+	if err := os.WriteFile(outPath, []byte(raw+"\n"), 0644); err != nil {
+		return fmt.Errorf("write %s: %w", outPath, err)
+	}
+	slog.Info("Wrote run config", "path", outPath)
+	return nil
+}
+
 func runDockerCompose(appID string, components []string, config map[string]string, args ...string) error {
 	// Inside the container, we mounted the full repo to /root/fw-edge
 	appDir := fmt.Sprintf("/root/fw-edge/apps/%s", appID)
+
+	if err := writeRunConfig(appDir, config); err != nil {
+		slog.Warn("Failed to write run_config.json", "app_id", appID, "err", err)
+	}
 
 	composeArgs := append([]string{"compose"}, args...)
 	if len(components) > 0 {
@@ -221,7 +248,7 @@ func composeEnv(hostDir string, extra map[string]string) []string {
 		overrides["EDGE_NATS_URL"] = *edgeNatsURL
 	}
 	for k, v := range extra {
-		if k == "" || k == "HOST_PROJECT_DIR" {
+		if k == "" || k == "HOST_PROJECT_DIR" || k == "FW_RUN_CONFIG_JSON" {
 			continue
 		}
 		overrides[k] = v
