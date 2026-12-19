@@ -13,11 +13,17 @@ message NodeCommand {
     Type type = 1;
     string app_id = 2; // e.g., "yolo-bench-1"
 
-    // Optional payload (could be useful later for passing env vars, etc.)
+    // Per-deployment environment overrides forwarded into docker compose.
     map<string, string> config = 3;
 
     // Optional list of specific components to start (e.g., ["logic", "compute"])
     repeated string components = 4;
+
+    // Force recreating containers even if compose sees no config diff (for one-shot jobs).
+    bool force_recreate = 5;
+
+    // Rebuild component images before starting (off by default; compose still builds missing images).
+    bool build = 6;
 }
 
 // Registration sent from App components to the Engine

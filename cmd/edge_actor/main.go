@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 var (
 	natsURL       *string
+	edgeNatsURL   *string
 	nodeID        *string
 	nodeRole      *string
 	advertiseAddr *string
@@ -28,6 +30,7 @@ var (
 func init() {
 	godotenv.Load()
 	natsURL = flag.String("nats-url", "nats://localhost:4222", "Central Nats server URL for C2")
+	edgeNatsURL = flag.String("edge-nats-url", envOr("EDGE_NATS_URL", ""), "Edge NATS server URL forwarded to app containers")
 	nodeID = flag.String("node-id", os.Getenv("NODE_ID"), "Unique ID of this edge node")
 	nodeRole = flag.String("node-role", envOr("NODE_ROLE", "subordinate"), "main or subordinate")
 	advertiseAddr = flag.String("advertise-addr", os.Getenv("ADVERTISE_ADDR"), "Address other nodes use to reach this board")
@@ -128,6 +131,17 @@ func statusHeartbeat(ctx context.Context, nc *nats.Conn) {
 	}
 }
 
+func startArgs(cmd *pb.NodeCommand) []string {
+	args := []string{"up", "-d"}
+	if cmd.Build {
+		args = append(args, "--build")
+	}
+	if cmd.ForceRecreate {
+		args = append(args, "--force-recreate")
+	}
+	return args
+}
+
 func handleCommand(msg *nats.Msg) {
 	var cmd pb.NodeCommand
 	if err := proto.Unmarshal(msg.Data, &cmd); err != nil {
@@ -135,12 +149,13 @@ func handleCommand(msg *nats.Msg) {
 		return
 	}
 
-	slog.Info("Received command", "type", cmd.Type, "app_id", cmd.AppId)
+	slog.Info("Received command", "type", cmd.Type, "app_id", cmd.AppId, "components", cmd.Components, "force_recreate", cmd.ForceRecreate, "build", cmd.Build)
 
 	switch cmd.Type {
 	case pb.NodeCommand_START_APP:
+		args := startArgs(&cmd)
 		go func() {
-			err := runDockerCompose(cmd.AppId, cmd.Components, "up", "-d", "--build")
+			err := runDockerCompose(cmd.AppId, cmd.Components, cmd.Config, args...)
 			if err != nil {
 				slog.Error("Failed to start app", "app_id", cmd.AppId, "err", err)
 			} else {
@@ -149,7 +164,7 @@ func handleCommand(msg *nats.Msg) {
 		}()
 	case pb.NodeCommand_STOP_APP:
 		go func() {
-			err := runDockerCompose(cmd.AppId, cmd.Components, "down")
+			err := runDockerCompose(cmd.AppId, cmd.Components, cmd.Config, "down")
 			if err != nil {
 				slog.Error("Failed to stop app", "app_id", cmd.AppId, "err", err)
 			} else {
@@ -159,7 +174,7 @@ func handleCommand(msg *nats.Msg) {
 	}
 }
 
-func runDockerCompose(appID string, components []string, args ...string) error {
+func runDockerCompose(appID string, components []string, config map[string]string, args ...string) error {
 	// Inside the container, we mounted the full repo to /root/fw-edge
 	appDir := fmt.Sprintf("/root/fw-edge/apps/%s", appID)
 
@@ -173,7 +188,7 @@ func runDockerCompose(appID string, components []string, args ...string) error {
 	c := exec.Command("docker", composeArgs...)
 	c.Dir = appDir
 	hostDir := getHostProjectDir()
-	c.Env = composeEnv(hostDir)
+	c.Env = composeEnv(hostDir, config)
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr
 
@@ -191,31 +206,46 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// composeEnv is the actor environment plus the identity of this node, so an
-// app compose file can publish CENTRAL_NATS_URL, NODE_ID and ADVERTISE_ADDR
-// into the containers it starts. Later values would be ignored by Go's
-// os.Getenv, so replaced keys are dropped from the inherited list first.
-func composeEnv(hostDir string) []string {
-	drop := map[string]bool{
-		"NODE_ID": true, "NODE_ROLE": true, "ADVERTISE_ADDR": true,
-		"CENTRAL_NATS_URL": true, "HOST_PROJECT_DIR": true,
+// composeEnv merges the actor's process environment, host node identity, and
+// per-deployment config from NodeCommand. Keys in overrides are stripped from
+// the inherited env first so Go's os.Getenv sees the intended value.
+// HOST_PROJECT_DIR always stays bound to the local host path.
+func composeEnv(hostDir string, extra map[string]string) []string {
+	overrides := map[string]string{
+		"NODE_ID":          *nodeID,
+		"NODE_ROLE":        *nodeRole,
+		"ADVERTISE_ADDR":   *advertiseAddr,
+		"CENTRAL_NATS_URL": *natsURL,
 	}
-	env := make([]string, 0, len(os.Environ())+5)
+	if *edgeNatsURL != "" {
+		overrides["EDGE_NATS_URL"] = *edgeNatsURL
+	}
+	for k, v := range extra {
+		if k == "" || k == "HOST_PROJECT_DIR" {
+			continue
+		}
+		overrides[k] = v
+	}
+	if hostDir != "" {
+		overrides["HOST_PROJECT_DIR"] = hostDir
+	}
+
+	env := make([]string, 0, len(os.Environ())+len(overrides))
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if drop[key] {
+		if _, replaced := overrides[key]; replaced {
 			continue
 		}
 		env = append(env, entry)
 	}
-	env = append(env,
-		"NODE_ID="+*nodeID,
-		"NODE_ROLE="+*nodeRole,
-		"ADVERTISE_ADDR="+*advertiseAddr,
-		"CENTRAL_NATS_URL="+*natsURL,
-	)
-	if hostDir != "" {
-		env = append(env, "HOST_PROJECT_DIR="+hostDir)
+
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		env = append(env, k+"="+overrides[k])
 	}
 	return env
 }
