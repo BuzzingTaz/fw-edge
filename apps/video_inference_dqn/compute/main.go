@@ -743,11 +743,29 @@ func startSchedulerGRPCServer() {
 // registerWithEngine tells the central engine which host:port this compute
 // process is listening on. The experiment script reads that list back and
 // passes it to the scheduler. No-op when CENTRAL_NATS_URL is unset.
+// waitForPythonWorker blocks until the YOLO process accepts the local TCP connection.
+// The engine is told about this node only after that, so a client waiting on
+// /api/v1/ready does not start the benchmark while the container is still loading.
+func waitForPythonWorker() {
+	addr := fmt.Sprintf("127.0.0.1:%d", *udpPort)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err == nil {
+			conn.Close()
+			log.Printf("Python worker is accepting connections on %s", addr)
+			return
+		}
+		log.Printf("waiting for Python worker on %s", addr)
+		time.Sleep(time.Second)
+	}
+}
+
 func registerWithEngine() {
 	natsURL := os.Getenv("CENTRAL_NATS_URL")
 	if natsURL == "" {
 		return
 	}
+	waitForPythonWorker()
 	advertise := os.Getenv("ADVERTISE_ADDR")
 	if advertise == "" {
 		log.Printf("CENTRAL_NATS_URL is set but ADVERTISE_ADDR is empty; compute will not register")
@@ -767,6 +785,7 @@ func registerWithEngine() {
 	}
 	endpoint := fmt.Sprintf("%s:%d", advertise, *port)
 
+	logged := false
 	for {
 		nc, err := nats.Connect(natsURL)
 		if err != nil {
@@ -785,17 +804,22 @@ func registerWithEngine() {
 		nc.Close()
 		if err != nil {
 			log.Printf("engine registration: %v", err)
+			logged = false
 			time.Sleep(2 * time.Second)
 			continue
 		}
 		var resp epb.AppRegistrationResponse
 		if err := proto.Unmarshal(msg.Data, &resp); err != nil || !resp.Success {
 			log.Printf("engine registration rejected: %v", err)
+			logged = false
 			time.Sleep(2 * time.Second)
 			continue
 		}
-		log.Printf("registered with engine as %s at %s", id, endpoint)
-		return
+		if !logged {
+			log.Printf("registered with engine as %s at %s", id, endpoint)
+			logged = true
+		}
+		time.Sleep(10 * time.Second)
 	}
 }
 

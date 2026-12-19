@@ -43,6 +43,9 @@ go.work
 results/
 rt_data/
 
+*.onnx
+*.engine
+
 *.log
 eval_*.log
 scheduler_metrics.csv
