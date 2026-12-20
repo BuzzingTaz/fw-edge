@@ -8,12 +8,13 @@ package scheduler
 // carries the constants, and LoadRLModel refuses a model whose layout differs.
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -118,7 +119,7 @@ var (
 	metaPeriod = 500 * time.Millisecond
 
 	decisionMu  sync.Mutex
-	decisionCSV *bufio.Writer
+	decisionCSV *ReopeningCSV
 )
 
 func (s *Scheduler) parseModel(path string) (*RLModel, error) {
@@ -531,41 +532,76 @@ func (s *Scheduler) selectByPolicy(policy int, feats []float64) string {
 
 // EnableDecisionCSV writes one row per scheduling decision.
 func EnableDecisionCSV(path string, nNodes int) error {
-	f, err := os.Create(path)
+	var hdr strings.Builder
+	hdr.WriteString("frame_id,decision_ms,policy,action,outcome")
+	for i := 0; i < nNodes*5+1; i++ {
+		fmt.Fprintf(&hdr, ",f%d", i)
+	}
+	hdr.WriteString("\n")
+
+	csv, err := NewReopeningCSV(path, hdr.String(), 1<<16, time.Second)
 	if err != nil {
 		return err
 	}
 	decisionMu.Lock()
-	defer decisionMu.Unlock()
-	decisionCSV = bufio.NewWriterSize(f, 1<<16)
-	decisionCSV.WriteString("frame_id,decision_ms,policy,action,outcome")
-	for i := 0; i < nNodes*5+1; i++ {
-		fmt.Fprintf(decisionCSV, ",f%d", i)
+	old := decisionCSV
+	decisionCSV = csv
+	decisionMu.Unlock()
+	if old != nil {
+		_ = old.Close()
 	}
-	decisionCSV.WriteString("\n")
 	return nil
+}
+
+// EnsureDecisionCSV recreates decisions.csv (and its parent directory)
+// if it was removed while the scheduler is running.
+func EnsureDecisionCSV() error {
+	decisionMu.Lock()
+	csv := decisionCSV
+	decisionMu.Unlock()
+	if csv == nil {
+		return nil
+	}
+	return csv.Ensure()
+}
+
+// CloseDecisionCSV flushes and closes the decision CSV if open.
+func CloseDecisionCSV() error {
+	decisionMu.Lock()
+	csv := decisionCSV
+	decisionCSV = nil
+	decisionMu.Unlock()
+	if csv == nil {
+		return nil
+	}
+	return csv.Close()
 }
 
 // outcome: 0 = dispatched, 1 = shed by the policy, 2 = dropped at the in-flight cap
 func logDecision(frameID string, policy, action int, outcome int, feats []float64) {
 	decisionMu.Lock()
-	defer decisionMu.Unlock()
-	if decisionCSV == nil {
+	csv := decisionCSV
+	decisionMu.Unlock()
+	if csv == nil {
 		return
 	}
-	fmt.Fprintf(decisionCSV, "%s,%d,%d,%d,%d", frameID, time.Now().UnixMilli(), policy, action, outcome)
-	for _, v := range feats {
-		fmt.Fprintf(decisionCSV, ",%.5f", v)
-	}
-	decisionCSV.WriteString("\n")
+	nowMs := time.Now().UnixMilli()
+	_ = csv.Write(func(w io.Writer) {
+		fmt.Fprintf(w, "%s,%d,%d,%d,%d", frameID, nowMs, policy, action, outcome)
+		for _, v := range feats {
+			fmt.Fprintf(w, ",%.5f", v)
+		}
+		io.WriteString(w, "\n")
+	})
 }
 
 func flushDecisionCSV() {
 	decisionMu.Lock()
-	if decisionCSV != nil {
-		decisionCSV.Flush()
-	}
+	csv := decisionCSV
 	decisionMu.Unlock()
+	if csv != nil {
+		_ = csv.Flush()
+	}
 }
 
 func decisionLogEnabled() bool {

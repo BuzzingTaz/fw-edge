@@ -47,8 +47,8 @@ var (
 
 	upgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
-	csvFile *os.File
-	logChan = make(chan string, 5000) // Increased buffer
+	metricsCSV *scheduler.ReopeningCSV
+	logChan    = make(chan metricsLogEntry, 5000) // Increased buffer
 
 	// Config flags
 	windowSize       = flag.Int("window-size", 1, "Window size for batch scheduling (1=per-frame)")
@@ -146,6 +146,25 @@ func startMQTT() {
 		}
 		slog.Error("MQTT: broker not reachable, retrying", "broker", *mqttBrokerFlag, "err", t.Error())
 		time.Sleep(2 * time.Second)
+	}
+}
+
+type metricsLogEntry struct {
+	line   string
+	active bool
+}
+
+func ensureOutputCSVs() {
+	if metricsCSV != nil {
+		if err := metricsCSV.Ensure(); err != nil {
+			slog.Warn("Failed to ensure metrics CSV", "err", err)
+		}
+	}
+	if err := scheduler.EnsureDecisionCSV(); err != nil {
+		slog.Warn("Failed to ensure decision CSV", "err", err)
+	}
+	if err := scheduler.EnsureFrameStagesCSV(); err != nil {
+		slog.Warn("Failed to ensure frame stages CSV", "err", err)
 	}
 }
 
@@ -338,6 +357,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("WebSocket connection established for user", "userID", userID, "streamID", streamID)
 
+	ensureOutputCSVs()
 	ensureNodeStreams()
 
 	// Read frames from frontend
@@ -1053,16 +1073,14 @@ func main() {
 	}()
 
 	var err error
-	csvFile, err = os.OpenFile(metricsCSVPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	metricsCSV, err = scheduler.NewReopeningCSV(metricsCSVPath, metricsCSVHeader, 0, time.Second)
 	if err != nil {
-		slog.Error("Failed to open metrics CSV file", "err", err)
+		slog.Error("Failed to open metrics CSV file", "path", metricsCSVPath, "err", err)
 	} else {
-		csvFile.WriteString(metricsCSVHeader)
-
 		go func() {
-			for logLine := range logChan {
-				if csvFile != nil {
-					csvFile.WriteString(logLine)
+			for entry := range logChan {
+				if err := metricsCSV.WriteString(entry.line, entry.active); err != nil {
+					slog.Warn("Failed to write metrics CSV row", "err", err)
 				}
 			}
 		}()
@@ -1156,7 +1174,12 @@ func main() {
 		var lastTotalFrames int64
 		var lastTime = time.Now()
 
-		for range ticker.C {
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-ticker.C:
+			}
 			if globalScheduler == nil {
 				continue
 			}
@@ -1194,6 +1217,11 @@ func main() {
 			if !exists {
 				continue
 			}
+
+			clientStatesMu.RLock()
+			activeClients := len(clientStates)
+			clientStatesMu.RUnlock()
+			hasActivity := activeClients > 0 || total != lastTotalFrames
 
 			// Calculate FPS
 			fps := float64(total-lastTotalFrames) / elapsed
@@ -1287,7 +1315,7 @@ func main() {
 			})
 
 			select {
-			case logChan <- logLine:
+			case logChan <- metricsLogEntry{line: logLine, active: hasActivity}:
 			default:
 				slog.Warn("CSV log channel full, dropping log line")
 			}
@@ -1331,10 +1359,12 @@ func main() {
 	slog.Info("Shutdown signal received. Cleaning up...")
 
 	// Graceful shutdown
-	close(logChan)
-	if csvFile != nil {
-		csvFile.Close()
+	bgCancel()
+	if metricsCSV != nil {
+		_ = metricsCSV.Close()
 	}
+	_ = scheduler.CloseDecisionCSV()
+	_ = scheduler.CloseFrameStagesCSV()
 
 	// Close all client connections
 	clientStatesMu.Lock()
@@ -1449,6 +1479,7 @@ func (s *schedulerGRPCServer) StreamFrames(stream pb.SchedulerStream_StreamFrame
 			clientStateRegistered = true
 			slog.Info("gRPC client state registered", "streamID", streamID, "userID", userID)
 
+			ensureOutputCSVs()
 			ensureNodeStreams()
 		}
 

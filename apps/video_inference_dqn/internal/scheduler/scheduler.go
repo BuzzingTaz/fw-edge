@@ -1,14 +1,13 @@
 package scheduler
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"net/http"
-	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -988,43 +987,76 @@ func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultT
 // ---- Per-frame stage log (one row per completed frame, with the node used) ----
 var (
 	frameCSVMu sync.Mutex
-	frameCSV   *bufio.Writer
+	frameCSV   *ReopeningCSV
 )
+
+const frameStagesCSVHeader = "frame_id,stream_id,node,result_ms,s1,s2,s3,s4,s5,s6,s7,s8,s9,e2e_ms\n"
 
 // EnableFrameStagesCSV starts writing one CSV row per completed frame.
 func EnableFrameStagesCSV(path string) error {
-	f, err := os.Create(path)
+	csv, err := NewReopeningCSV(path, frameStagesCSVHeader, 1<<16, time.Second)
 	if err != nil {
 		return err
 	}
 	frameCSVMu.Lock()
-	frameCSV = bufio.NewWriterSize(f, 1<<16)
-	frameCSV.WriteString("frame_id,stream_id,node,result_ms,s1,s2,s3,s4,s5,s6,s7,s8,s9,e2e_ms\n")
+	old := frameCSV
+	frameCSV = csv
 	frameCSVMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 	return nil
+}
+
+// EnsureFrameStagesCSV recreates frame_stages.csv (and its parent directory)
+// if it was removed while the scheduler is running.
+func EnsureFrameStagesCSV() error {
+	frameCSVMu.Lock()
+	csv := frameCSV
+	frameCSVMu.Unlock()
+	if csv == nil {
+		return nil
+	}
+	return csv.Ensure()
+}
+
+// CloseFrameStagesCSV flushes and closes the per-frame stage CSV if open.
+func CloseFrameStagesCSV() error {
+	frameCSVMu.Lock()
+	csv := frameCSV
+	frameCSV = nil
+	frameCSVMu.Unlock()
+	if csv == nil {
+		return nil
+	}
+	return csv.Close()
 }
 
 func writeFrameStagesRow(r *FrameLatencyRecord) {
 	frameCSVMu.Lock()
-	defer frameCSVMu.Unlock()
-	if frameCSV == nil {
+	csv := frameCSV
+	frameCSVMu.Unlock()
+	if csv == nil {
 		return
 	}
 	st := r.Stages
-	fmt.Fprintf(frameCSV, "%s,%s,%s,%d,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
-		r.FrameID, r.StreamID, r.NodeName, r.Timestamp,
-		st.Stage1_ClientToScheduler, st.Stage2_SchedulerDecision, st.Stage3_SchedulerToCompute,
-		st.Stage4_ComputeToPython, st.Stage5_PythonDecode, st.Stage6_YOLOInference,
-		st.Stage7_PythonToCompute, st.Stage8_ComputeToScheduler, st.Stage9_SchedulerToFrontend,
-		st.TotalEndToEnd)
+	_ = csv.Write(func(w io.Writer) {
+		fmt.Fprintf(w, "%s,%s,%s,%d,%.2f,%.3f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+			r.FrameID, r.StreamID, r.NodeName, r.Timestamp,
+			st.Stage1_ClientToScheduler, st.Stage2_SchedulerDecision, st.Stage3_SchedulerToCompute,
+			st.Stage4_ComputeToPython, st.Stage5_PythonDecode, st.Stage6_YOLOInference,
+			st.Stage7_PythonToCompute, st.Stage8_ComputeToScheduler, st.Stage9_SchedulerToFrontend,
+			st.TotalEndToEnd)
+	})
 }
 
 func flushFrameStagesCSV() {
 	frameCSVMu.Lock()
-	if frameCSV != nil {
-		frameCSV.Flush()
-	}
+	csv := frameCSV
 	frameCSVMu.Unlock()
+	if csv != nil {
+		_ = csv.Flush()
+	}
 }
 
 // RecordFrontendSend records when a result is written to the frontend WebSocket/client

@@ -63,6 +63,7 @@
         "MQTT_PORT",
         "MQTT_QOS"
       ],
+      "recreate": true,
       "wait_ready": true,
       "ready_timeout_s": 60
     },
