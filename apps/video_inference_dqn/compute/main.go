@@ -1,23 +1,17 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
-	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/BuzzingTaz/fw-edge-apps/apps/video_inference_dqn/proto"
@@ -54,15 +48,6 @@ var (
 	pendingResultsMu sync.RWMutex
 )
 
-// --- Metrics (atomic for queue, mutex for rare latency writes) ------
-var (
-	metricQueue     int32
-	metricLat       float64
-	metricLatMu     sync.Mutex
-	completionTimes []time.Time
-	completionMu    sync.Mutex
-)
-
 type frameRecvInfo struct {
 	Time      time.Time
 	StageTs   *pb.StageTimestamps
@@ -86,19 +71,6 @@ func (s *frameRecvTime) Store(frameID string, info frameRecvInfo) {
 	s.mu.Unlock()
 }
 
-func decrementMetricQueue() {
-	for {
-		old := atomic.LoadInt32(&metricQueue)
-		if old <= 0 {
-			atomic.StoreInt32(&metricQueue, 0)
-			break
-		}
-		if atomic.CompareAndSwapInt32(&metricQueue, old, old-1) {
-			break
-		}
-	}
-}
-
 func (s *frameRecvTime) LoadAndDelete(frameID string) (frameRecvInfo, bool) {
 	s.mu.Lock()
 	info, ok := s.times[frameID]
@@ -116,203 +88,7 @@ func (s *frameRecvTime) Cleanup(maxAge time.Duration) {
 	for id, info := range s.times {
 		if now.Sub(info.Time) > maxAge {
 			delete(s.times, id)
-			decrementMetricQueue()
 		}
-	}
-}
-
-// --- Hardware helpers -----------------------------------------------
-func getTemperature() float64 {
-	data, err := os.ReadFile("/sys/class/thermal/thermal_zone0/temp")
-	if err != nil {
-		return 42.0
-	}
-	tempStr := strings.TrimSpace(string(data))
-	tempVal, err := strconv.ParseFloat(tempStr, 64)
-	if err != nil {
-		return 42.0
-	}
-	return tempVal / 1000.0
-}
-
-func getMemory() float64 {
-	data, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 30.0
-	}
-	var memTotal, memAvailable float64
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "MemTotal:") {
-			fields := strings.Fields(line)
-			memTotal, _ = strconv.ParseFloat(fields[1], 64)
-		}
-		if strings.HasPrefix(line, "MemAvailable:") {
-			fields := strings.Fields(line)
-			memAvailable, _ = strconv.ParseFloat(fields[1], 64)
-		}
-	}
-	if memTotal == 0 {
-		return 30.0
-	}
-	return ((memTotal - memAvailable) / memTotal) * 100.0
-}
-
-func getCPU() float64 {
-	data, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return 15.0
-	}
-	scanner := bufio.NewScanner(strings.NewReader(string(data)))
-	scanner.Scan()
-	fields := strings.Fields(scanner.Text())
-	var total float64
-	for i := 1; i < len(fields); i++ {
-		val, _ := strconv.ParseFloat(fields[i], 64)
-		total += val
-	}
-	idle, _ := strconv.ParseFloat(fields[4], 64)
-	return (1.0 - (idle / total)) * 100.0
-}
-
-func readSysfsFloat(path string) (float64, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	val, err := strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
-	if err != nil {
-		return 0, false
-	}
-	return val, true
-}
-
-var (
-	powerPathsOnce sync.Once
-	powerVPath     string
-	powerIPath     string
-)
-
-// getPower returns VDD_IN (total module input) power in watts from the onboard
-// INA3221, channel 1. The hwmon index differs across boards and JetPack
-// versions, so the path is discovered by glob. Returns -1 if no sensor is found,
-// so missing power data is visible in the CSV instead of being estimated.
-func getPower() float64 {
-	powerPathsOnce.Do(func() {
-		patterns := []string{
-			"/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*/in1_input",
-			"/sys/devices/platform/bus@0/c240000.i2c/i2c-1/1-0040/hwmon/hwmon*/in1_input",
-			"/sys/bus/i2c/drivers/ina3221/*/hwmon/hwmon*/in1_input",
-		}
-		for _, pat := range patterns {
-			if m, _ := filepath.Glob(pat); len(m) > 0 {
-				powerVPath = m[0]
-				powerIPath = strings.TrimSuffix(m[0], "in1_input") + "curr1_input"
-				break
-			}
-		}
-		if powerVPath == "" {
-			log.Printf("WARNING: INA3221 power sensor not found; power will be reported as -1")
-		} else {
-			log.Printf("Power sensor: %s , %s", powerVPath, powerIPath)
-		}
-	})
-	if powerVPath == "" {
-		return -1
-	}
-	voltageMV, vOK := readSysfsFloat(powerVPath)
-	currentMA, iOK := readSysfsFloat(powerIPath)
-	if vOK && iOK {
-		return (voltageMV * currentMA) / 1_000_000.0
-	}
-	return -1
-}
-
-func getGPU() float64 {
-	gpuPaths := []string{
-		"/sys/devices/gpu.0/load",
-		"/sys/class/devfreq/57000000.gpu/load",
-		"/sys/class/devfreq/17000000.gpu/load",
-		"/sys/devices/platform/host1x/57000000.gpu/devfreq/57000000.gpu/load",
-	}
-
-	for _, path := range gpuPaths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		valStr := strings.TrimSpace(string(data))
-		if strings.Contains(valStr, "@") {
-			parts := strings.Split(valStr, "@")
-			valStr = parts[0]
-		}
-		if strings.Contains(valStr, "/") {
-			parts := strings.Split(valStr, "/")
-			num, err1 := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-			den, err2 := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-			if err1 == nil && err2 == nil && den > 0 {
-				val := (num / den) * 100.0
-				if val > 0 {
-					return val
-				}
-			}
-		}
-		val, err := strconv.ParseFloat(valStr, 64)
-		if err == nil {
-			if val > 100.0 {
-				val = val / 10.0
-			}
-			if val > 0 {
-				return val
-			}
-		}
-	}
-
-	q := atomic.LoadInt32(&metricQueue)
-	if q > 0 {
-		return math.Min(98.0, 40.0+float64(q)*10.0)
-	}
-	return 0.0
-}
-
-// --- Metrics HTTP server --------------------------------------------
-func startMetricsServer(grpcPort int) {
-	metricsPort := grpcPort - 1
-	http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		q := atomic.LoadInt32(&metricQueue)
-
-		completionMu.Lock()
-		cutoff := time.Now().Add(-5 * time.Second)
-		idx := 0
-		for idx < len(completionTimes) && completionTimes[idx].Before(cutoff) {
-			idx++
-		}
-		completionTimes = completionTimes[idx:]
-		tp := float64(len(completionTimes)) / 5.0
-		completionMu.Unlock()
-
-		metricLatMu.Lock()
-		lat := metricLat
-		metricLatMu.Unlock()
-
-		metrics := map[string]float64{
-			"cpu":         getCPU(),
-			"gpu":         getGPU(),
-			"memory":      getMemory(),
-			"temperature": getTemperature(),
-			"queue":       float64(q),
-			"latency":     lat,
-			"throughput":  tp,
-			"power":       getPower(),
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(metrics)
-	})
-	log.Printf("Metrics HTTP server starting on :%d", metricsPort)
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", metricsPort), nil); err != nil {
-		log.Fatalf("Failed to start metrics server: %v", err)
 	}
 }
 
@@ -522,7 +298,6 @@ func runSession(parent context.Context,
 				UdpSendMs: time.Now().UnixMilli(),
 				StreamId:  frame.StreamId,
 			})
-			atomic.AddInt32(&metricQueue, 1)
 		}
 	}()
 
@@ -551,16 +326,6 @@ func runSession(parent context.Context,
 				var streamID string
 				computeRecvResultMs := time.Now().UnixMilli()
 				if recvInfo, ok := recvTimes.LoadAndDelete(res.frameID); ok {
-					lat := float64(time.Since(recvInfo.Time).Milliseconds())
-					metricLatMu.Lock()
-					if metricLat == 0 {
-						metricLat = lat
-					} else {
-						metricLat = 0.9*metricLat + 0.1*lat
-					}
-					metricLatMu.Unlock()
-					// log.Printf("Frame %s total compute latency: %.2fms (EMA: %.2fms)", res.frameID, lat, metricLat)
-
 					originalStageTS = recvInfo.StageTs
 					if originalStageTS != nil {
 						originalStageTS.ComputeReceiveMs = recvInfo.Time.UnixMilli()
@@ -604,14 +369,6 @@ func runSession(parent context.Context,
 					errChan <- err
 					return
 				}
-
-				if ok {
-					decrementMetricQueue()
-				}
-
-				completionMu.Lock()
-				completionTimes = append(completionTimes, time.Now())
-				completionMu.Unlock()
 			}
 		}
 	}()
@@ -883,7 +640,6 @@ func main() {
 		}
 		go startMQTT()
 	}
-	go startMetricsServer(*port)
 
 	select {}
 }

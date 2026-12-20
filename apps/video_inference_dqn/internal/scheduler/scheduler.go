@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,21 @@ type NodeMetrics struct {
 	Power       float64 `json:"power"`
 }
 
+// HardwareMetrics carries board-level sensor readings published by resource_monitor.
+// Optional sensors use Has* flags so partial samples keep previous values.
+type HardwareMetrics struct {
+	CPU            float64
+	Memory         float64
+	HasGPU         bool
+	GPU            float64
+	HasTemperature bool
+	Temperature    float64
+	HasPower       bool
+	Power          float64
+}
+
+const throughputWindow = 5 * time.Second
+
 // WindowConfig controls window-based scheduling
 type WindowConfig struct {
 	Enabled    bool
@@ -108,10 +124,12 @@ type StreamState struct {
 
 // Scheduler is the central scheduling engine
 type Scheduler struct {
-	nodes         Nodes
-	metricsMu     sync.RWMutex
-	nodeMetrics   map[string]NodeMetrics
-	dqnSidecarURL string
+	nodes           Nodes
+	metricsMu       sync.RWMutex
+	nodeMetrics     map[string]NodeMetrics
+	nodeLatEWMA     map[string]float64
+	nodeCompletions map[string][]time.Time
+	dqnSidecarURL   string
 
 	// Round-robin state
 	rrIndex int
@@ -206,6 +224,8 @@ func NewScheduler(nodes Nodes, dqnURL string, windowConfig WindowConfig) *Schedu
 		nodes:           nodes,
 		ForcedPolicy:    -1,
 		nodeMetrics:     make(map[string]NodeMetrics),
+		nodeLatEWMA:     make(map[string]float64),
+		nodeCompletions: make(map[string][]time.Time),
 		dqnSidecarURL:   dqnURL,
 		rrIndex:         0,
 		NodeFrames:      make(map[string]int64),
@@ -229,7 +249,7 @@ func NewScheduler(nodes Nodes, dqnURL string, windowConfig WindowConfig) *Schedu
 			Temperature: 35.0,
 			Queue:       0.0,
 			Latency:     5.0,
-			Throughput:  30.0,
+			Throughput:  0.0,
 			Power:       5.0,
 		}
 		s.NodeFrames[node] = 0
@@ -439,12 +459,77 @@ func (s *Scheduler) UpdateNodeMetrics(node string, metrics NodeMetrics) {
 	s.nodeMetrics[node] = metrics
 }
 
-// GetNodeMetrics retrieves metrics for a node
+// UpdateHardwareMetrics updates board sensor fields from resource_monitor without
+// overwriting local execution metrics (queue, latency EWMA, completion throughput).
+func (s *Scheduler) UpdateHardwareMetrics(node string, hw HardwareMetrics) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	m := s.nodeMetrics[node]
+	m.CPU = hw.CPU
+	m.Memory = hw.Memory
+	if hw.HasGPU {
+		m.GPU = hw.GPU
+	}
+	if hw.HasTemperature {
+		m.Temperature = hw.Temperature
+	}
+	if hw.HasPower {
+		m.Power = hw.Power
+	}
+	s.nodeMetrics[node] = m
+}
+
+func (s *Scheduler) recordNodeCompletion(node string, latMs float64, now time.Time) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	if latMs > 0 {
+		if prev, ok := s.nodeLatEWMA[node]; !ok || prev == 0 {
+			s.nodeLatEWMA[node] = latMs
+		} else {
+			s.nodeLatEWMA[node] = 0.9*prev + 0.1*latMs
+		}
+		m := s.nodeMetrics[node]
+		m.Latency = s.nodeLatEWMA[node]
+		s.nodeMetrics[node] = m
+	}
+	cutoff := now.Add(-throughputWindow)
+	ts := s.nodeCompletions[node]
+	idx := 0
+	for idx < len(ts) && ts[idx].Before(cutoff) {
+		idx++
+	}
+	if idx > 0 {
+		copy(ts, ts[idx:])
+		ts = ts[:len(ts)-idx]
+	}
+	s.nodeCompletions[node] = append(ts, now)
+}
+
+func (s *Scheduler) liveMetricsRLocked(node string, now time.Time) (NodeMetrics, bool) {
+	m, exists := s.nodeMetrics[node]
+	if !exists {
+		return NodeMetrics{}, false
+	}
+	m.Queue = float64(s.GetInFlight(node))
+	if lat, ok := s.nodeLatEWMA[node]; ok && lat > 0 {
+		m.Latency = lat
+	}
+	if ts, tracked := s.nodeCompletions[node]; tracked {
+		cutoff := now.Add(-throughputWindow)
+		idx := sort.Search(len(ts), func(i int) bool {
+			return !ts[i].Before(cutoff)
+		})
+		m.Throughput = float64(len(ts)-idx) / throughputWindow.Seconds()
+	}
+	return m, true
+}
+
+// GetNodeMetrics retrieves metrics for a node, combining board sensors with live
+// scheduler-side queue depth, latency EWMA, and 5s completion throughput.
 func (s *Scheduler) GetNodeMetrics(node string) (NodeMetrics, bool) {
 	s.metricsMu.RLock()
 	defer s.metricsMu.RUnlock()
-	m, exists := s.nodeMetrics[node]
-	return m, exists
+	return s.liveMetricsRLocked(node, time.Now())
 }
 
 // ConstructStateVector builds the 18-dimensional state vector
@@ -452,14 +537,15 @@ func (s *Scheduler) ConstructStateVector() []float64 {
 	s.metricsMu.RLock()
 	defer s.metricsMu.RUnlock()
 
+	now := time.Now()
 	state := make([]float64, 0, 18)
 	for i := 0; i < 3; i++ {
 		nodeName := "node1"
 		if i < len(s.nodes) {
 			nodeName = s.nodes[i]
 		}
-		m := s.nodeMetrics[nodeName]
-		state = append(state, m.CPU, m.Memory, m.Temperature, float64(s.GetInFlight(nodeName)), m.Latency, m.Throughput)
+		m, _ := s.liveMetricsRLocked(nodeName, now)
+		state = append(state, m.CPU, m.Memory, m.Temperature, m.Queue, m.Latency, m.Throughput)
 	}
 	return state
 }
@@ -581,10 +667,13 @@ func (s *Scheduler) SelectNodeHierarchical(frame *Frame) (Node, int, StageTimest
 
 	var pickedNode string
 
+	now := time.Now()
 	s.metricsMu.RLock()
-	metrics := make(map[string]NodeMetrics)
+	metrics := make(map[string]NodeMetrics, len(s.nodes))
 	for _, node := range s.nodes {
-		metrics[node] = s.nodeMetrics[node]
+		if m, ok := s.liveMetricsRLocked(node, now); ok {
+			metrics[node] = m
+		}
 	}
 	s.metricsMu.RUnlock()
 
@@ -843,6 +932,11 @@ func ComputePerStageLatency(ts StageTimestamps) PerStageLatency {
 func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultTS StageTimestamps) {
 	s.DecrementInFlight(nodeName)
 
+	var computeLatMs float64
+	if resultTS.ComputeReceiveMs > 0 && resultTS.ComputeReceiveResultMs >= resultTS.ComputeReceiveMs {
+		computeLatMs = float64(resultTS.ComputeReceiveResultMs - resultTS.ComputeReceiveMs)
+	}
+
 	s.frameTrackerMu.Lock()
 	if frame, ok := s.frameTracker[frameID]; ok {
 		frame.StageTS.SchedulerReceiveResultMs = time.Now().UnixMilli()
@@ -872,6 +966,9 @@ func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultT
 		dispatchToResult := stages.Stage2_SchedulerDecision + stages.Stage3_SchedulerToCompute +
 			stages.Stage4_ComputeToPython + stages.Stage5_PythonDecode + stages.Stage6_YOLOInference +
 			stages.Stage7_PythonToCompute + stages.Stage8_ComputeToScheduler
+		if computeLatMs == 0 && dispatchToResult > 0 {
+			computeLatMs = dispatchToResult
+		}
 		rlObserveResult(nodeName, stages.Stage6_YOLOInference, dispatchToResult)
 
 		latencyRecordsMu.Lock()
@@ -884,6 +981,8 @@ func (s *Scheduler) RecordResultLatency(frameID string, nodeName string, resultT
 		delete(s.frameTracker, frameID)
 	}
 	s.frameTrackerMu.Unlock()
+
+	s.recordNodeCompletion(nodeName, computeLatMs, time.Now())
 }
 
 // ---- Per-frame stage log (one row per completed frame, with the node used) ----

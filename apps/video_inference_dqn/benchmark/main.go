@@ -12,8 +12,6 @@ import (
 	"io"
 	"log"
 	"math/rand"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -50,8 +48,7 @@ var (
 	summaryPath   = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
 	jitterStart   = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
 	jpegDir       = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
-	engineURL     = flag.String("engine-url", os.Getenv("ENGINE_URL"), "C2 engine base URL. When set, the duration clock starts only after every deployed compute node answers")
-	readyTimeout  = flag.Duration("ready-timeout", 10*time.Minute, "How long to wait for edge containers before giving up")
+	readyTimeout  = flag.Duration("ready-timeout", 1*time.Minute, "How long to wait for scheduler connection before giving up")
 )
 
 // Per-frame latency samples (only frames sent after warmup)
@@ -210,88 +207,6 @@ func runStream(ctx context.Context, client pb.SchedulerStreamClient, streamConf 
 	}
 }
 
-type readyReport struct {
-	Ready     bool     `json:"ready"`
-	Expected  int      `json:"expected"`
-	Online    int      `json:"online"`
-	Endpoints []string `json:"endpoints"`
-	Pending   []string `json:"pending"`
-}
-
-// waitForEdge polls the engine until every node from the last deploy has registered,
-// then checks each compute container's metrics port from this client. The benchmark
-// duration clock starts only after this returns.
-func waitForEdge() error {
-	if strings.TrimSpace(*engineURL) == "" {
-		return nil
-	}
-	base := strings.TrimRight(*engineURL, "/")
-	deadline := time.Now().Add(*readyTimeout)
-	client := &http.Client{Timeout: 2 * time.Second}
-	var last string
-	for {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("not online after %s (%s)", *readyTimeout, last)
-		}
-		rep, err := fetchReady(client, base)
-		switch {
-		case err != nil:
-			last = err.Error()
-		case rep.Expected == 0:
-			log.Printf("engine has no deploy request; starting the clock")
-			return nil
-		case rep.Ready && endpointsAnswer(client, rep.Endpoints):
-			log.Printf("edge containers online (%d/%d); starting the clock", rep.Online, rep.Expected)
-			return nil
-		case rep.Ready:
-			last = fmt.Sprintf("%d/%d registered, metrics ports not answering yet", rep.Online, rep.Expected)
-			log.Printf("waiting for edge containers: %s", last)
-		default:
-			last = fmt.Sprintf("%d/%d registered, still waiting for %v", rep.Online, rep.Expected, rep.Pending)
-			log.Printf("waiting for edge containers: %s", last)
-		}
-		time.Sleep(2 * time.Second)
-	}
-}
-
-func fetchReady(client *http.Client, base string) (readyReport, error) {
-	var rep readyReport
-	resp, err := client.Get(base + "/api/v1/ready?app_id=video_inference_dqn&component=compute")
-	if err != nil {
-		return rep, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return rep, fmt.Errorf("engine ready status %s", resp.Status)
-	}
-	err = json.NewDecoder(resp.Body).Decode(&rep)
-	return rep, err
-}
-
-func endpointsAnswer(client *http.Client, endpoints []string) bool {
-	for _, endpoint := range endpoints {
-		host, portStr, err := net.SplitHostPort(endpoint)
-		if err != nil {
-			return false
-		}
-		port, err := strconv.Atoi(portStr)
-		if err != nil || port < 1 {
-			return false
-		}
-		resp, err := client.Get(fmt.Sprintf("http://%s:%d/metrics", host, port-1))
-		if err != nil {
-			log.Printf("compute %s not answering: %v", endpoint, err)
-			return false
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			log.Printf("compute %s metrics status %s", endpoint, resp.Status)
-			return false
-		}
-	}
-	return true
-}
-
 func firstEndpoint(raw string) string {
 	for _, part := range strings.Split(raw, ",") {
 		if ep := strings.TrimSpace(part); ep != "" {
@@ -310,11 +225,6 @@ func applyBenchmarkEnvDefaults() {
 			*schedulerAddr = ep
 		} else if ep := strings.TrimSpace(os.Getenv("SCHEDULER_ADDR")); ep != "" {
 			*schedulerAddr = ep
-		}
-	}
-	if !set["engine-url"] && strings.TrimSpace(*engineURL) == "" {
-		if v := strings.TrimSpace(os.Getenv("FW_ENGINE_URL")); v != "" {
-			*engineURL = v
 		}
 	}
 	if !set["streams"] {
@@ -466,10 +376,6 @@ func main() {
 				})
 			}
 		}
-	}
-
-	if err := waitForEdge(); err != nil {
-		log.Fatalf("Edge resources not online: %v", err)
 	}
 
 	log.Printf("Connecting benchmark to scheduler at %s with %d streams...", conf.SchedulerAddr, len(streams))

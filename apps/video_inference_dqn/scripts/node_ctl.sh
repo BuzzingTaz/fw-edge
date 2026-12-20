@@ -12,5 +12,5 @@ MQTTFLAGS=""
 [ -n "${2:-}" ] && [ -n "${3:-}" ] && MQTTFLAGS="-node-id $2 -mqtt-broker $3"
 nohup ./compute_bin -port 9997 -udp-port 5000 -tracker-port 5005 $MQTTFLAGS > compute.log 2>&1 &
 sleep 2
-echo "[$(hostname)] metrics: $(curl -s -m 2 http://localhost:9996/metrics | head -c 250)"
-grep -E "Power sensor|WARNING|MQTT" compute.log
+echo "[$(hostname)] compute listening: $(ss -tlnH 'sport = :9997' 2>/dev/null || echo unknown)"
+grep -E "listening|WARNING|MQTT" compute.log
