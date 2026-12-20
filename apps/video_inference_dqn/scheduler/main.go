@@ -72,6 +72,8 @@ var (
 	transportFlag    = flag.String("transport", "grpc", "Scheduler-to-compute transport: grpc (direct streams) or mqtt (via broker)")
 	mqttBrokerFlag   = flag.String("mqtt-broker", "tcp://127.0.0.1:1884", "MQTT broker address (used with -transport mqtt)")
 	mqttQoSFlag      = flag.Int("mqtt-qos", 0, "MQTT QoS for frames and results (0 or 1)")
+	edgeNatsURLFlag  = flag.String("edge-nats-url", "", "Edge NATS server URL for resource_monitor metrics (or EDGE_NATS_URL env)")
+	computeNodesFlag = flag.String("compute-nodes", "", "Comma-separated C2 node IDs for compute slots node1..N (or FW_NODES_COMPUTE env)")
 )
 
 // MQTT transport: frames are published to aset/node/<node>/frames and each compute
@@ -174,18 +176,6 @@ var (
 	connectingNodes   = make(map[string]bool)
 	connectingNodesMu sync.Mutex
 )
-
-func getMetricsURL(addr string) string {
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return fmt.Sprintf("http://%s:9996/metrics", addr)
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return fmt.Sprintf("http://%s:9996/metrics", host)
-	}
-	return fmt.Sprintf("http://%s:%d/metrics", host, port-1)
-}
 
 func calculateQoS(m scheduler.NodeMetrics) float64 {
 	qosL := math.Exp(-m.Latency / 50.0)
@@ -669,6 +659,18 @@ func applySchedulerEnvDefaults() (string, []string, map[string]string) {
 			*noFailoverFlag = true
 		}
 	}
+	if !set["edge-nats-url"] {
+		if v := strings.TrimSpace(os.Getenv("EDGE_NATS_URL")); v != "" {
+			*edgeNatsURLFlag = v
+		} else if mainAddr := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR")); mainAddr != "" {
+			*edgeNatsURLFlag = fmt.Sprintf("nats://%s:4223", mainAddr)
+		}
+	}
+	if !set["compute-nodes"] {
+		if v := strings.TrimSpace(os.Getenv("FW_NODES_COMPUTE")); v != "" {
+			*computeNodesFlag = v
+		}
+	}
 
 	*forcedPolicyFlag, *rlModelFlag, *metaModelFlag = resolvePolicyPreset(*forcedPolicyFlag, *rlModelFlag, *metaModelFlag)
 
@@ -793,6 +795,114 @@ func registerSchedulerWithEngine(ctx context.Context, listenPort string) {
 		case <-time.After(10 * time.Second):
 		}
 	}
+}
+
+func buildNodeSlotMap(computeNodesRaw string, slots []string) map[string]string {
+	m := make(map[string]string, len(slots)*2)
+	for i, id := range parseEndpointList(computeNodesRaw) {
+		slot := fmt.Sprintf("node%d", i+1)
+		if i < len(slots) {
+			slot = slots[i]
+		}
+		m[id] = slot
+	}
+	for _, slot := range slots {
+		if _, exists := m[slot]; !exists {
+			m[slot] = slot
+		}
+	}
+	return m
+}
+
+func applyResourceMetrics(sched *scheduler.Scheduler, slotMap map[string]string, rm *epb.ResourceMetrics) (string, bool) {
+	if sched == nil || rm == nil {
+		return "", false
+	}
+	slot, ok := slotMap[rm.NodeId]
+	if !ok {
+		return "", false
+	}
+	hw := scheduler.HardwareMetrics{
+		CPU:    float64(rm.CpuPercent),
+		Memory: float64(rm.MemoryPercent),
+	}
+	if rm.GpuPercent != nil {
+		hw.HasGPU = true
+		hw.GPU = float64(*rm.GpuPercent)
+	}
+	if rm.TemperatureC != nil {
+		hw.HasTemperature = true
+		hw.Temperature = float64(*rm.TemperatureC)
+	} else if rm.GpuTemperatureC != nil {
+		hw.HasTemperature = true
+		hw.Temperature = float64(*rm.GpuTemperatureC)
+	}
+	if rm.PowerMw != nil {
+		hw.HasPower = true
+		hw.Power = float64(*rm.PowerMw) / 1000.0
+	}
+	sched.UpdateHardwareMetrics(slot, hw)
+	return slot, true
+}
+
+func subscribeResourceMetrics(ctx context.Context, natsURL string, slotMap map[string]string, sched *scheduler.Scheduler) {
+	if strings.TrimSpace(natsURL) == "" {
+		slog.Warn("EDGE_NATS_URL not set; skipping resource_monitor subscription")
+		return
+	}
+	var nc *nats.Conn
+	for {
+		var err error
+		nc, err = nats.Connect(
+			natsURL,
+			nats.Name("video_inference_dqn-scheduler-metrics"),
+			nats.RetryOnFailedConnect(true),
+			nats.ReconnectWait(2*time.Second),
+			nats.MaxReconnects(-1),
+		)
+		if err == nil {
+			break
+		}
+		slog.Warn("resource metrics: edge NATS connect failed", "url", natsURL, "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+	defer nc.Close()
+
+	var seen sync.Map
+	sub, err := nc.Subscribe("edge.metrics.resource.>", func(msg *nats.Msg) {
+		var rm epb.ResourceMetrics
+		if err := proto.Unmarshal(msg.Data, &rm); err != nil {
+			slog.Warn("resource metrics: bad protobuf payload", "subject", msg.Subject, "err", err)
+			return
+		}
+		if rm.NodeId == "" {
+			rm.NodeId = strings.TrimPrefix(msg.Subject, "edge.metrics.resource.")
+		}
+		slot, ok := applyResourceMetrics(sched, slotMap, &rm)
+		if !ok {
+			return
+		}
+		if _, loaded := seen.LoadOrStore(rm.NodeId, struct{}{}); !loaded {
+			slog.Info("Receiving resource_monitor metrics",
+				"node_id", rm.NodeId,
+				"slot", slot,
+				"source", rm.StatsSource,
+				"jetson", rm.JetsonStatsOk,
+			)
+		}
+	})
+	if err != nil {
+		slog.Error("resource metrics: subscribe failed", "err", err)
+		return
+	}
+	defer sub.Unsubscribe()
+
+	slog.Info("Subscribed to edge.metrics.resource.>", "url", natsURL, "slots", slotMap)
+	<-ctx.Done()
 }
 
 func main() {
@@ -967,55 +1077,12 @@ func main() {
 		globalScheduler.IncrementDroppedFrames()
 	}
 
-	// Metrics polling goroutine
-	go func() {
-		client := &http.Client{Timeout: 1500 * time.Millisecond}
-		for {
-			for _, node := range nodes {
-				addr := nodeAddrs[node]
-				url := getMetricsURL(addr)
-				resp, err := client.Get(url)
-				if err != nil {
-					// Check if gRPC stream is active for this node
-					streamsMu.RLock()
-					streamActive := (activeStreams[node] != nil) || (mqttMode() && mqttClient != nil && mqttClient.IsConnected())
-					streamsMu.RUnlock()
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
 
-					if streamActive {
-						// Stream is alive and healthy! Supply realistic metrics so DQN can route to it
-						inFlight := float64(globalScheduler.GetInFlight(node))
-						globalScheduler.UpdateNodeMetrics(node, scheduler.NodeMetrics{
-							CPU:         25.0 + inFlight*5.0,
-							Memory:      30.0,
-							Temperature: 45.0,
-							Queue:       inFlight,
-							Latency:     35.0, // Realistic cross-city WAN + Orin YOLO latency
-							Throughput:  30.0,
-							Power:       10.0,
-						})
-					} else {
-						// Node is truly offline/unreachable
-						globalScheduler.UpdateNodeMetrics(node, scheduler.NodeMetrics{
-							CPU:         99.0,
-							Memory:      99.0,
-							Temperature: 85.0,
-							Queue:       99.0,
-							Latency:     9999.0,
-							Throughput:  0.0,
-							Power:       15.0,
-						})
-					}
-					continue
-				}
-				var m scheduler.NodeMetrics
-				if err := json.NewDecoder(resp.Body).Decode(&m); err == nil {
-					globalScheduler.UpdateNodeMetrics(node, m)
-				}
-				resp.Body.Close()
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-	}()
+	// Subscribe to framework resource_monitor metrics over Edge NATS.
+	slotMap := buildNodeSlotMap(*computeNodesFlag, nodes)
+	go subscribeResourceMetrics(bgCtx, *edgeNatsURLFlag, slotMap, globalScheduler)
 
 	// Telemetry logging goroutine with per-stage latency
 	go func() {
@@ -1181,9 +1248,7 @@ func main() {
 	}()
 
 	_, listenPort, _ := net.SplitHostPort(lis.Addr().String())
-	regCtx, regCancel := context.WithCancel(context.Background())
-	defer regCancel()
-	go registerSchedulerWithEngine(regCtx, listenPort)
+	go registerSchedulerWithEngine(bgCtx, listenPort)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

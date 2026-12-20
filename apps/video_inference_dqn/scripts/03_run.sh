@@ -19,10 +19,11 @@ FPS=${5:-30}
 shift 5 2>/dev/null || shift $#
 
 # Prefer the endpoints compute registered with the engine. Main node becomes NODE1.
+COMPUTE_NODES=""
 if [ -n "${ENGINE_URL:-}" ]; then
   NODES_JSON=$(curl -sf -m 2 "$ENGINE_URL/api/v1/nodes" 2>/dev/null || true)
   if [ -n "$NODES_JSON" ]; then
-    mapfile -t _EPS < <(python3 -c '
+    mapfile -t _ROWS < <(python3 -c '
 import json, sys
 nodes = json.loads(sys.argv[1])
 rows, seen = [], set()
@@ -31,21 +32,27 @@ for n in nodes:
         ep = c.get("endpoint") or ""
         if c.get("component_id") == "compute" and ep and ep not in seen:
             seen.add(ep)
-            rows.append((0 if n.get("role") == "main" else 1, ep))
-for _, ep in sorted(rows):
-    print(ep)
+            rows.append((0 if n.get("role") == "main" else 1, ep, n.get("node_id") or ""))
+for _, ep, nid in sorted(rows):
+    print(f"{ep}\t{nid}")
 ' "$NODES_JSON")
+    _EPS=(); _NIDS=()
+    for _r in "${_ROWS[@]}"; do
+      _EPS+=("${_r%%$'\t'*}")
+      _NIDS+=("${_r#*$'\t'}")
+    done
     WANT=$((1 + ${#PEERS[@]}))
     if [ "${#_EPS[@]}" -lt "$WANT" ]; then
       echo "ERROR: engine at $ENGINE_URL reports only ${#_EPS[@]}/$WANT unique compute endpoints: ${_EPS[*]:-(none)}" >&2
-      echo "Check /api/v1/ready and docker logs video_inference_dqn-compute-1 on each board (and make sure no stale bare-metal compute_bin is holding :9996/:9997)." >&2
+      echo "Check /api/v1/ready and docker logs video_inference_dqn-compute-1 on each board (and make sure no stale bare-metal compute_bin is holding :9997)." >&2
       curl -sf -m 2 "$ENGINE_URL/api/v1/ready?app_id=video_inference_dqn" >&2 || true; echo >&2
       exit 1
     fi
     NODE1="${_EPS[0]:-}"
     NODE2="${_EPS[1]:-}"
     NODE3="${_EPS[2]:-}"
-    echo "compute endpoints: ${NODE1} ${NODE2} ${NODE3}"
+    COMPUTE_NODES=$(IFS=,; echo "${_NIDS[*]}")
+    echo "compute endpoints: ${NODE1} ${NODE2} ${NODE3} (nodes: ${COMPUTE_NODES})"
   else
     echo "WARNING: engine at $ENGINE_URL unreachable; falling back to cluster.env endpoints: $NODE1 $NODE2 $NODE3" >&2
   fi
@@ -136,6 +143,8 @@ if [ "$POLICY" = "14" ]; then MODEL=${META_MODEL:-rl/meta_dqn_power.json};  RLFL
 
 docker compose run -d --no-deps --name "$SCHED_CTR" \
   -u "$(id -u):$(id -g)" \
+  -e EDGE_NATS_URL="${EDGE_NATS_URL:-}" \
+  -e FW_NODES_COMPUTE="$COMPUTE_NODES" \
   scheduler service \
   -policy "$SCHED_POLICY" "${RLFLAGS[@]}" -epsilon 0 -epsilon-min 0 \
   -max-inflight "${MAX_INFLIGHT:-32}" \
@@ -153,8 +162,6 @@ fi
   for p in localhost "${PEERS[@]}"; do echo "$p: $( [ "$p" = localhost ] && nvpmodel -q 2>/dev/null | tr '\n' ' ' || ssh "$p" 'nvpmodel -q 2>/dev/null | tr "\n" " "')"; done
 } > "$OUT/meta.txt"
 
-READY_ARGS=()
-[ -n "${ENGINE_URL:-}" ] && READY_ARGS=(-engine-url "$ENGINE_URL")
 BENCH_VOLS=()
 BENCH_JPEG=()
 if [ -n "${JPEG_DIR:-}" ]; then
@@ -166,7 +173,7 @@ docker compose run --rm --no-deps --name "$BENCH_CTR" \
   -u "$(id -u):$(id -g)" "${BENCH_VOLS[@]}" \
   benchmark service \
   -streams "$STREAMS" -duration "$DUR" -fps "$FPS" -warmup 10 \
-  "${READY_ARGS[@]}" "${BENCH_JPEG[@]}" \
+  "${BENCH_JPEG[@]}" \
   -out "$OUT/frames.csv" -summary "$OUT/summary.json" > "$OUT/benchmark.log" 2>&1
 BENCH_RC=$?
 

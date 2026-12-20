@@ -63,18 +63,8 @@ else:
     sleep 5
   done
   echo "timed out waiting for $want compute containers to register ($status)" >&2
-  echo "Check docker logs video_inference_dqn-compute-1 on pending nodes (or stale bare-metal compute_bin holding :9996/:9997)." >&2
+  echo "Check docker logs video_inference_dqn-compute-1 on pending nodes (or stale bare-metal compute_bin holding :9997)." >&2
   curl -sf -m 2 "$ENGINE_URL/api/v1/ready?app_id=video_inference_dqn" || true; echo >&2
-  return 1
-}
-
-wait_metrics() {
-  local addr=$1
-  for _ in $(seq 1 60); do
-    curl -sf -m 2 "http://$addr:9996/metrics" >/dev/null && { echo "[$addr] compute metrics up"; return 0; }
-    sleep 5
-  done
-  echo "[$addr] compute metrics did not come up on :9996" >&2
   return 1
 }
 
@@ -131,6 +121,4 @@ curl -sf -m 10 -X POST "$ENGINE_URL/api/v1/deploy" \
 echo
 
 wait_ready "$want" || exit 1
-wait_metrics "$MAIN_ADDR" || exit 1
-for p in "${PEERS[@]}"; do wait_metrics "$(peer_addr "$p")" || exit 1; done
 echo "Compute is up. Next: bash scripts/03_run.sh <label> <policy> <streams>"
