@@ -171,6 +171,8 @@ fi
 
 docker compose run --rm --no-deps --name "$BENCH_CTR" \
   -u "$(id -u):$(id -g)" "${BENCH_VOLS[@]}" \
+  -e RUN_ID="$LABEL" \
+  -e EDGE_INGEST_URL="${EDGE_INGEST_URL:-http://127.0.0.1:8888}" \
   benchmark service \
   -streams "$STREAMS" -duration "$DUR" -fps "$FPS" -warmup 10 \
   "${BENCH_JPEG[@]}" \

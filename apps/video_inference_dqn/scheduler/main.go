@@ -905,6 +905,56 @@ func subscribeResourceMetrics(ctx context.Context, natsURL string, slotMap map[s
 	<-ctx.Done()
 }
 
+const metricsCSVHeader = "timestamp,cpu,memory,temperature,queue,latency,throughput,power,selected_policy,selected_node,qos,dqn_inference_ms,exploration_ms,exploitation_ms,scheduler_decision_ms,total_frames,dropped_frames,scheduler_queue_len,node1_frames,node2_frames,node3_frames,node1_throughput,node2_throughput,node3_throughput,avg_inference_latency,policy0_frames,policy1_frames,policy2_frames,policy3_frames,end_to_end_latency_ms,fps,scheduler_utilization,s1_client_to_sched_ms,s2_sched_decision_ms,s3_sched_to_compute_ms,s4_compute_to_python_ms,s5_python_decode_ms,s6_yolo_inference_ms,s7_python_to_compute_ms,s8_compute_to_sched_ms,s9_sched_to_frontend_ms,node1_gpu,node2_gpu,node3_gpu,node1_cpu,node2_cpu,node3_cpu,node1_memory,node2_memory,node3_memory,policy4_frames,node1_pred_w,node2_pred_w,node3_pred_w,node1_power,node2_power,node3_power\n"
+
+type metricsCSVRow struct {
+	ts         int64
+	sel        scheduler.NodeMetrics
+	selPol     int
+	selNode    string
+	qos        float64
+	dqnDur     float64
+	exploreDur float64
+	exploitDur float64
+	decDur     float64
+	total      int64
+	dropped    int64
+	queueLen   int64
+	n1, n2, n3 int64
+	m1, m2, m3 scheduler.NodeMetrics
+	p0, p1, p2 int64
+	p3, p4     int64
+	e2eLatency float64
+	fps        float64
+	util       float64
+	avgStages  scheduler.PerStageLatency
+	predW      map[string]float64
+}
+
+func formatMetricsCSVRow(r metricsCSVRow) string {
+	return fmt.Sprintf("%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%s,%.4f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+		r.ts, r.sel.CPU, r.sel.Memory, r.sel.Temperature, r.sel.Queue, r.sel.Latency, r.sel.Throughput, r.sel.Power,
+		r.selPol, r.selNode, r.qos, r.dqnDur, r.exploreDur, r.exploitDur, r.decDur,
+		r.total, r.dropped, r.queueLen, r.n1, r.n2, r.n3,
+		r.m1.Throughput, r.m2.Throughput, r.m3.Throughput, r.sel.Latency,
+		r.p0, r.p1, r.p2, r.p3, r.e2eLatency, r.fps, r.util,
+		r.avgStages.Stage1_ClientToScheduler,
+		r.avgStages.Stage2_SchedulerDecision,
+		r.avgStages.Stage3_SchedulerToCompute,
+		r.avgStages.Stage4_ComputeToPython,
+		r.avgStages.Stage5_PythonDecode,
+		r.avgStages.Stage6_YOLOInference,
+		r.avgStages.Stage7_PythonToCompute,
+		r.avgStages.Stage8_ComputeToScheduler,
+		r.avgStages.Stage9_SchedulerToFrontend,
+		r.m1.GPU, r.m2.GPU, r.m3.GPU,
+		r.m1.CPU, r.m2.CPU, r.m3.CPU,
+		r.m1.Memory, r.m2.Memory, r.m3.Memory,
+		r.p4, r.predW["node1"], r.predW["node2"], r.predW["node3"],
+		r.m1.Power, r.m2.Power, r.m3.Power,
+	)
+}
+
 func main() {
 	flag.Parse()
 	metricsCSVPath, dynNodes, dynAddrs := applySchedulerEnvDefaults()
@@ -992,8 +1042,7 @@ func main() {
 	if err != nil {
 		slog.Error("Failed to open metrics CSV file", "err", err)
 	} else {
-		// Expanded CSV header with per-stage latency columns, GPU, CPU, and Memory metrics for 3 nodes
-		csvFile.WriteString("timestamp,cpu,memory,temperature,queue,latency,throughput,power,selected_policy,selected_node,qos,dqn_inference_ms,exploration_ms,exploitation_ms,scheduler_decision_ms,total_frames,dropped_frames,scheduler_queue_len,node1_frames,node2_frames,node3_frames,node1_throughput,node2_throughput,node3_throughput,avg_inference_latency,policy0_frames,policy1_frames,policy2_frames,policy3_frames,end_to_end_latency_ms,fps,scheduler_utilization,s1_client_to_sched_ms,s2_sched_decision_ms,s3_sched_to_compute_ms,s4_compute_to_python_ms,s5_python_decode_ms,s6_yolo_inference_ms,s7_python_to_compute_ms,s8_compute_to_sched_ms,s9_sched_to_frontend_ms,node1_gpu,node2_gpu,node3_gpu,node1_cpu,node2_cpu,node3_cpu,node1_memory,node2_memory,node3_memory,policy4_frames,node1_pred_w,node2_pred_w,node3_pred_w\n")
+		csvFile.WriteString(metricsCSVHeader)
 
 		go func() {
 			for logLine := range logChan {
@@ -1191,26 +1240,36 @@ func main() {
 				"e2e_ms", fmt.Sprintf("%.1f", avgStages.TotalEndToEnd),
 			)
 
-			logLine := fmt.Sprintf("%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%s,%.4f,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.3f,%.3f,%.3f\n",
-				ts, m.CPU, m.Memory, m.Temperature, m.Queue, m.Latency, m.Throughput, m.Power,
-				selPol, selNode, qos, dqnDur, exploreDur, exploitDur, decDur,
-				total, dropped, queueLen, n1, n2, n3,
-				m1.Throughput, m2.Throughput, m3.Throughput, m.Latency,
-				p0, p1, p2, p3, e2eLatency, fps, utilization,
-				avgStages.Stage1_ClientToScheduler,
-				avgStages.Stage2_SchedulerDecision,
-				avgStages.Stage3_SchedulerToCompute,
-				avgStages.Stage4_ComputeToPython,
-				avgStages.Stage5_PythonDecode,
-				avgStages.Stage6_YOLOInference,
-				avgStages.Stage7_PythonToCompute,
-				avgStages.Stage8_ComputeToScheduler,
-				avgStages.Stage9_SchedulerToFrontend,
-				m1.GPU, m2.GPU, m3.GPU,
-				m1.CPU, m2.CPU, m3.CPU,
-				m1.Memory, m2.Memory, m3.Memory,
-				p4, predW["node1"], predW["node2"], predW["node3"],
-			)
+			logLine := formatMetricsCSVRow(metricsCSVRow{
+				ts:         ts,
+				sel:        m,
+				selPol:     selPol,
+				selNode:    selNode,
+				qos:        qos,
+				dqnDur:     dqnDur,
+				exploreDur: exploreDur,
+				exploitDur: exploitDur,
+				decDur:     decDur,
+				total:      total,
+				dropped:    dropped,
+				queueLen:   queueLen,
+				n1:         n1,
+				n2:         n2,
+				n3:         n3,
+				m1:         m1,
+				m2:         m2,
+				m3:         m3,
+				p0:         p0,
+				p1:         p1,
+				p2:         p2,
+				p3:         p3,
+				p4:         p4,
+				e2eLatency: e2eLatency,
+				fps:        fps,
+				util:       utilization,
+				avgStages:  avgStages,
+				predW:      predW,
+			})
 
 			select {
 			case logChan <- logLine:

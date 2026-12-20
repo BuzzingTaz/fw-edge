@@ -12,6 +12,8 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,6 +48,9 @@ var (
 	warmup        = flag.Int("warmup", 10, "Seconds at start excluded from percentile statistics")
 	perFrameCSV   = flag.String("out", "", "Optional per-frame CSV path (stream_id,send_ms,recv_ms,e2e_ms,in_window)")
 	summaryPath   = flag.String("summary", "", "Optional JSON summary path (p50/p95/p99, fps, drops)")
+	runIDFlag     = flag.String("run-id", "", "Run identifier (or RUN_ID env) for output paths and edge_ingest resource export")
+	edgeIngestURL = flag.String("edge-ingest-url", "", "Optional edge_ingest base URL (or EDGE_INGEST_URL / FW_MAIN_ADDR env) to dump resource_telemetry.csv")
+	resourceCSV   = flag.String("resource-out", "", "Optional local output path for resource_telemetry.csv copied from edge_ingest")
 	jitterStart   = flag.Bool("phase-jitter", true, "Start each stream at a random phase within one frame interval (avoids synchronized bursts)")
 	jpegDir       = flag.String("jpeg-dir", "", "Optional directory of real .jpg frames to cycle through instead of the synthetic frame")
 	readyTimeout  = flag.Duration("ready-timeout", 1*time.Minute, "How long to wait for scheduler connection before giving up")
@@ -260,13 +265,28 @@ func applyBenchmarkEnvDefaults() {
 			*jpegDir = v
 		}
 	}
-	if runID := strings.TrimSpace(os.Getenv("RUN_ID")); runID != "" {
+	if !set["run-id"] {
+		if v := strings.TrimSpace(os.Getenv("RUN_ID")); v != "" {
+			*runIDFlag = v
+		}
+	}
+	if !set["edge-ingest-url"] {
+		if v := strings.TrimSpace(os.Getenv("EDGE_INGEST_URL")); v != "" {
+			*edgeIngestURL = v
+		} else if mainAddr := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR")); mainAddr != "" {
+			*edgeIngestURL = fmt.Sprintf("http://%s:8888", mainAddr)
+		}
+	}
+	if runID := strings.TrimSpace(*runIDFlag); runID != "" {
 		outDir := filepath.Join("results", runID)
 		if !set["out"] && *perFrameCSV == "" {
 			*perFrameCSV = filepath.Join(outDir, "frames.csv")
 		}
 		if !set["summary"] && *summaryPath == "" {
 			*summaryPath = filepath.Join(outDir, "summary.json")
+		}
+		if !set["resource-out"] && *resourceCSV == "" {
+			*resourceCSV = filepath.Join(outDir, "resource_telemetry.csv")
 		}
 	}
 }
@@ -441,10 +461,105 @@ func main() {
 	}()
 
 	wg.Wait()
-	// Allow in-flight results to drain briefly
+	runEndMs := time.Now().UnixMilli()
+	// Allow in-flight results (and final 1 Hz resource_monitor samples) to drain briefly
 	time.Sleep(2 * time.Second)
 	writeResults(len(streams))
+	if err := exportResourceTelemetry(*edgeIngestURL, *runIDFlag, runStartMs, runEndMs, *resourceCSV); err != nil {
+		log.Printf("WARNING: failed to export resource telemetry: %v", err)
+	}
 	log.Println("Benchmark run completed successfully.")
+}
+
+func exportResourceTelemetry(baseURL, runID string, fromMs, toMs int64, destPath string) error {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	runID = strings.TrimSpace(runID)
+	if baseURL == "" || runID == "" {
+		return nil
+	}
+	if toMs < fromMs {
+		toMs = fromMs
+	}
+
+	payload, err := json.Marshal(struct {
+		UserID        string `json:"userId"`
+		FromUnixMs    int64  `json:"from_unix_ms"`
+		ToUnixMs      int64  `json:"to_unix_ms"`
+		ResourcesOnly bool   `json:"resources_only"`
+	}{
+		UserID:        runID,
+		FromUnixMs:    fromMs,
+		ToUnixMs:      toMs,
+		ResourcesOnly: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	saveResp, err := client.Post(baseURL+"/api/benchmarks/edge/save", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("POST edge/save: %w", err)
+	}
+	saveBody, _ := io.ReadAll(saveResp.Body)
+	saveResp.Body.Close()
+	if saveResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST edge/save status %d: %s", saveResp.StatusCode, strings.TrimSpace(string(saveBody)))
+	}
+
+	resourceName := "resource_telemetry.csv"
+	var saveOut struct {
+		ResourceFilename string `json:"resource_filename"`
+	}
+	if err := json.Unmarshal(saveBody, &saveOut); err == nil && saveOut.ResourceFilename != "" {
+		resourceName = saveOut.ResourceFilename
+	}
+
+	if strings.TrimSpace(destPath) == "" {
+		log.Printf("Saved %s on edge_ingest (%s)", resourceName, baseURL)
+		return nil
+	}
+
+	dlURL := fmt.Sprintf("%s/api/benchmarks/%s/download/%s", baseURL, url.PathEscape(runID), url.PathEscape(resourceName))
+	dlResp, err := client.Get(dlURL)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", dlURL, err)
+	}
+	csvBytes, readErr := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if dlResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s status %d: %s", dlURL, dlResp.StatusCode, strings.TrimSpace(string(csvBytes)))
+	}
+	if readErr != nil {
+		return fmt.Errorf("read %s: %w", dlURL, readErr)
+	}
+
+	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
+		return fmt.Errorf("create dir for %s: %w", destPath, err)
+	}
+	if err := os.WriteFile(destPath, csvBytes, 0644); err != nil {
+		return fmt.Errorf("write %s: %w", destPath, err)
+	}
+
+	rows := countCSVDataRows(csvBytes)
+	if rows == 0 {
+		log.Printf("WARNING: saved %s with 0 resource rows (check that edge_ingest is rebuilt and resource_monitor is running)", destPath)
+	} else {
+		log.Printf("Saved resource telemetry to %s (%d samples)", destPath, rows)
+	}
+	return nil
+}
+
+func countCSVDataRows(data []byte) int {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return 0
+	}
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= 1 {
+		return 0
+	}
+	return len(lines) - 1
 }
 
 func percentile(sorted []int64, p float64) float64 {
