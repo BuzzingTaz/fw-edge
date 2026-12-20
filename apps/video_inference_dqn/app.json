@@ -23,22 +23,30 @@
   },
   "components": [
     {
+      "name": "mosquitto",
+      "nodes": ["nvidia2"],
+      "env_keys": ["MQTT_PORT"],
+      "when": { "TRANSPORT": ["mqtt"] },
+      "wait_ready": false
+    },
+    {
       "name": "compute",
-      "placement": "each",
+      "nodes": ["nvidia2", "nvidia1", "nvidia3"],
+      "depends_on": ["mosquitto"],
       "env_keys": ["TRANSPORT", "MODEL_ENGINE", "MQTT_BROKER", "MQTT_PORT", "MQTT_QOS"],
       "wait_ready": true,
       "ready_timeout_s": 300
     },
     {
       "name": "dqn",
-      "placement": "main",
+      "nodes": ["nvidia2"],
       "env_keys": ["EPSILON"],
       "when": { "POLICY": ["-1", "-2"] },
       "wait_ready": false
     },
     {
       "name": "scheduler",
-      "placement": "main",
+      "nodes": ["nvidia2"],
       "depends_on": ["compute", "mosquitto", "dqn"],
       "env_keys": [
         "RUN_ID",
@@ -60,17 +68,10 @@
     },
     {
       "name": "benchmark",
-      "placement": "main",
+      "nodes": ["nvidia2"],
       "depends_on": ["scheduler"],
       "env_keys": ["RUN_ID", "STREAMS", "FPS", "DURATION", "WARMUP", "JPEG_DIR"],
       "recreate": true,
-      "wait_ready": false
-    },
-    {
-      "name": "mosquitto",
-      "placement": "main",
-      "env_keys": ["MQTT_PORT"],
-      "when": { "TRANSPORT": ["mqtt"] },
       "wait_ready": false
     }
   ]

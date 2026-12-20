@@ -517,6 +517,15 @@ func waitForPythonWorker() {
 	}
 }
 
+func firstCSVEntry(raw string) string {
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func applyEnvDefaults() {
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
@@ -532,7 +541,10 @@ func applyEnvDefaults() {
 		if v := strings.TrimSpace(os.Getenv("MQTT_BROKER")); v != "" {
 			*mqttBroker = v
 		} else if strings.EqualFold(strings.TrimSpace(os.Getenv("TRANSPORT")), "mqtt") {
-			host := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			host := firstCSVEntry(os.Getenv("FW_ADDR_MOSQUITTO"))
+			if host == "" {
+				host = strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			}
 			if host == "" {
 				host = "127.0.0.1"
 			}

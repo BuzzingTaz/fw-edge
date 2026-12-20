@@ -2,9 +2,9 @@
 # Host networking matches the ports the scheduler and compute processes dial.
 #
 # Deployed via C2 using apps/video_inference_dqn/app.json:
-#   Stage 0: compute (each board), plus mosquitto (mqtt) / dqn (policy -1/-2) on main
-#   Stage 1: scheduler (main), wired via FW_ENDPOINTS_COMPUTE
-#   Stage 2: benchmark (main, force-recreate), wired via FW_ENDPOINTS_SCHEDULER
+#   Stage 0: mosquitto (mqtt) / dqn (policy -1/-2) on nvidia2, compute on [nvidia2, nvidia1, nvidia3]
+#   Stage 1: scheduler on nvidia2, wired via FW_ENDPOINTS_COMPUTE and FW_ADDR_MOSQUITTO
+#   Stage 2: benchmark on nvidia2 (force-recreate), wired via FW_ENDPOINTS_SCHEDULER
 
 services:
   mosquitto:
@@ -50,6 +50,7 @@ services:
       ADVERTISE_ADDR: ${ADVERTISE_ADDR:-}
       FW_ENGINE_URL: ${FW_ENGINE_URL:-}
       FW_MAIN_ADDR: ${FW_MAIN_ADDR:-}
+      FW_ADDR_MOSQUITTO: ${FW_ADDR_MOSQUITTO:-}
       FW_ENDPOINTS_COMPUTE: ${FW_ENDPOINTS_COMPUTE:-}
       FW_NODES_COMPUTE: ${FW_NODES_COMPUTE:-}
       RUN_ID: ${RUN_ID:-}
@@ -124,6 +125,7 @@ services:
       ADVERTISE_ADDR: ${ADVERTISE_ADDR:-}
       FW_SLOT_NAME: ${FW_SLOT_NAME:-}
       FW_MAIN_ADDR: ${FW_MAIN_ADDR:-}
+      FW_ADDR_MOSQUITTO: ${FW_ADDR_MOSQUITTO:-}
       TRANSPORT: ${TRANSPORT:-grpc}
       MQTT_BROKER: ${MQTT_BROKER:-}
       MQTT_PORT: ${MQTT_PORT:-1884}

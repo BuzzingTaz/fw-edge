@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -359,6 +360,27 @@ func findMainAddr(active map[string]*NodeState) string {
 	return active[ids[0]].AdvertiseAddr
 }
 
+// selectPinnedNodes resolves an explicit ordered list of node IDs against active nodes.
+func selectPinnedNodes(active map[string]*NodeState, pinned []string) ([]string, error) {
+	chosen := make([]string, 0, len(pinned))
+	seen := make(map[string]bool, len(pinned))
+	for _, raw := range pinned {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, fmt.Errorf("pinned node id cannot be empty")
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate pinned node %q", id)
+		}
+		if _, ok := active[id]; !ok {
+			return nil, fmt.Errorf("pinned node %q is not active", id)
+		}
+		seen[id] = true
+		chosen = append(chosen, id)
+	}
+	return chosen, nil
+}
+
 // selectTargets picks node ids for one component in deterministic slot order.
 // placement "main" uses the least-loaded node that registered as main.
 // placement "each" uses every active node once (main first, then subordinates by address).
@@ -506,6 +528,7 @@ func (o *Orchestrator) StopApp(req DeployRequest) error {
 				Name:      c.Name,
 				Count:     c.Count,
 				Placement: c.Placement,
+				Nodes:     c.Nodes,
 				Config:    componentEnv(c, mergeConfig(m.Env, req.Config)),
 			})
 		}
@@ -529,11 +552,19 @@ func (o *Orchestrator) place(req DeployRequest, kind pb.NodeCommand_Type) error 
 	}
 	jobs := make([]job, 0, len(req.Components))
 	for _, compReq := range req.Components {
-		placement := compReq.Placement
-		if placement == "" {
-			placement = "any"
+		var (
+			nodes []string
+			err   error
+		)
+		if len(compReq.Nodes) > 0 {
+			nodes, err = selectPinnedNodes(active, compReq.Nodes)
+		} else {
+			placement := compReq.Placement
+			if placement == "" {
+				placement = "any"
+			}
+			nodes, err = selectTargets(active, placement, compReq.Count)
 		}
-		nodes, err := selectTargets(active, placement, compReq.Count)
 		if err != nil {
 			o.mu.RUnlock()
 			return fmt.Errorf("%s: %w", compReq.Name, err)

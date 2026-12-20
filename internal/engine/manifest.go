@@ -20,6 +20,7 @@ type AppManifest struct {
 type ManifestComponent struct {
 	Name          string              `json:"name"`
 	Placement     string              `json:"placement,omitempty"` // any (default), main, each
+	Nodes         []string            `json:"nodes,omitempty"`     // explicit ordered node IDs; overrides placement/count
 	Count         int                 `json:"count,omitempty"`
 	Env           map[string]string   `json:"env,omitempty"`
 	EnvKeys       []string            `json:"env_keys,omitempty"` // if non-empty, only these top-level env keys are forwarded
@@ -78,6 +79,19 @@ func validateManifest(m *AppManifest) error {
 		case "", "any", "main", "each":
 		default:
 			return fmt.Errorf("component %q has unknown placement %q", c.Name, c.Placement)
+		}
+		if len(c.Nodes) > 0 {
+			seenNodes := make(map[string]bool, len(c.Nodes))
+			for _, raw := range c.Nodes {
+				id := strings.TrimSpace(raw)
+				if id == "" {
+					return fmt.Errorf("component %q has an empty node id in nodes", c.Name)
+				}
+				if seenNodes[id] {
+					return fmt.Errorf("component %q lists duplicate node %q in nodes", c.Name, id)
+				}
+				seenNodes[id] = true
+			}
 		}
 	}
 	for _, c := range m.Components {

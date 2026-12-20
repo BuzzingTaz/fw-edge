@@ -19,6 +19,7 @@ type ComponentReq struct {
 	Name          string            `json:"name"`
 	Count         int               `json:"count"`
 	Placement     string            `json:"placement"` // any (default), main, each
+	Nodes         []string          `json:"nodes,omitempty"`
 	Config        map[string]string `json:"config,omitempty"`
 	ForceRecreate bool              `json:"force_recreate,omitempty"`
 	Build         bool              `json:"build,omitempty"`

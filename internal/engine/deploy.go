@@ -136,7 +136,15 @@ func (o *Orchestrator) DeployManifest(ctx context.Context, req DeployRequest, wa
 		planned[si] = make([]plannedComponent, len(stage))
 		stageStatuses[si] = make([]StageComponentStatus, len(stage))
 		for ci, comp := range stage {
-			nodes, err := selectTargets(active, comp.Placement, comp.Count)
+			var (
+				nodes []string
+				err   error
+			)
+			if len(comp.Nodes) > 0 {
+				nodes, err = selectPinnedNodes(active, comp.Nodes)
+			} else {
+				nodes, err = selectTargets(active, comp.Placement, comp.Count)
+			}
 			if err != nil {
 				o.mu.RUnlock()
 				return nil, fmt.Errorf("%s: %w", comp.Name, err)
@@ -226,16 +234,19 @@ func (o *Orchestrator) runDeployment(
 				baseCfg["FW_MAIN_ADDR"] = mainAddr
 			}
 
-			// Inject upstream dependency endpoints and node IDs in deterministic slot order.
+			// Inject upstream dependency endpoints, node IDs, and advertise addresses in deterministic slot order.
 			o.mu.RLock()
 			for _, dep := range pc.spec.DependsOn {
-				eps, depNodes := o.orderedComponentEndpointsLocked(deploy.AppID, dep)
+				eps, depNodes, depAddrs := o.orderedComponentEndpointsLocked(deploy.AppID, dep)
 				suffix := envVarSuffix(dep)
 				if len(eps) > 0 {
 					baseCfg["FW_ENDPOINTS_"+suffix] = strings.Join(eps, ",")
 				}
 				if len(depNodes) > 0 {
 					baseCfg["FW_NODES_"+suffix] = strings.Join(depNodes, ",")
+				}
+				if len(depAddrs) > 0 {
+					baseCfg["FW_ADDR_"+suffix] = strings.Join(depAddrs, ",")
 				}
 			}
 			o.mu.RUnlock()
@@ -366,13 +377,16 @@ func (o *Orchestrator) waitForComponentReady(ctx context.Context, appID, compone
 	}
 }
 
-func (o *Orchestrator) orderedComponentEndpointsLocked(appID, component string) ([]string, []string) {
-	var eps, nodeIDs []string
+func (o *Orchestrator) orderedComponentEndpointsLocked(appID, component string) ([]string, []string, []string) {
+	var eps, nodeIDs, addrs []string
 	for _, d := range o.desired {
 		if d.AppID != appID || d.Component != component {
 			continue
 		}
 		nodeIDs = append(nodeIDs, d.NodeID)
+		if node, ok := o.nodes[d.NodeID]; ok && node.AdvertiseAddr != "" {
+			addrs = append(addrs, node.AdvertiseAddr)
+		}
 		for _, ep := range o.endpoints {
 			if ep.AppID == d.AppID && ep.ComponentID == d.Component && ep.NodeID == d.NodeID && ep.Endpoint != "" {
 				eps = append(eps, ep.Endpoint)
@@ -380,7 +394,7 @@ func (o *Orchestrator) orderedComponentEndpointsLocked(appID, component string) 
 			}
 		}
 	}
-	return eps, nodeIDs
+	return eps, nodeIDs, addrs
 }
 
 func marshalRunConfig(d Deployment, runID string) ([]byte, error) {

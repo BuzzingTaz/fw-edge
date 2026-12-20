@@ -513,9 +513,18 @@ func init() {
 }
 
 func resolvePolicyPreset(policy int, rlModel, metaModel string) (int, string, string) {
+	skipMeta := strings.EqualFold(strings.TrimSpace(metaModel), "none")
+	if skipMeta {
+		metaModel = ""
+	}
 	switch policy {
 	case -2:
 		return -1, rlModel, metaModel
+	case 7:
+		if !skipMeta && metaModel == "" {
+			metaModel = "rl/meta_ddqn_policy.json"
+		}
+		return 7, rlModel, metaModel
 	case 8:
 		if rlModel == "" {
 			rlModel = "rl/ddqn_policy.json"
@@ -586,7 +595,13 @@ func applySchedulerEnvDefaults() (string, []string, map[string]string) {
 		if v := strings.TrimSpace(os.Getenv("MQTT_BROKER")); v != "" {
 			*mqttBrokerFlag = v
 		} else if *transportFlag == "mqtt" {
-			host := strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			var host string
+			if addrs := parseEndpointList(os.Getenv("FW_ADDR_MOSQUITTO")); len(addrs) > 0 {
+				host = addrs[0]
+			}
+			if host == "" {
+				host = strings.TrimSpace(os.Getenv("FW_MAIN_ADDR"))
+			}
 			if host == "" {
 				host = "127.0.0.1"
 			}
