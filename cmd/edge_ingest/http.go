@@ -9,13 +9,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/BuzzingTaz/fw-edge-apps/internal/metrics"
 )
 
-const benchmarksDir = "/benchmarks"
+const defaultBenchmarksDir = "/benchmarks"
 
-func (s *EdgeIngestServer) setupHTTPServer() {
+func (s *EdgeIngestServer) benchDir() string {
+	if s.benchmarksDir != "" {
+		return s.benchmarksDir
+	}
+	return defaultBenchmarksDir
+}
+
+func (s *EdgeIngestServer) httpHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	withCORS := func(next http.HandlerFunc) http.HandlerFunc {
@@ -37,10 +45,14 @@ func (s *EdgeIngestServer) setupHTTPServer() {
 	mux.HandleFunc("/api/benchmarks/{userId}/files", withCORS(s.handleListBenchmarkFiles))
 	mux.HandleFunc("/api/benchmarks/{userId}/download/{filename}", withCORS(s.handleDownloadBenchmarkFile))
 	mux.HandleFunc("/api/benchmarks/clear", withCORS(s.handleClearTelemetry))
+	return mux
+}
 
+func (s *EdgeIngestServer) setupHTTPServer() {
+	handler := s.httpHandler()
 	go func() {
-		slog.Info("Starting benchmark HTTP server", "addr", ":8888", "dir", benchmarksDir)
-		if err := http.ListenAndServe(":8888", mux); err != nil {
+		slog.Info("Starting benchmark HTTP server", "addr", ":8888", "dir", s.benchDir())
+		if err := http.ListenAndServe(":8888", handler); err != nil {
 			slog.Error("HTTP server failed", "error", err)
 		}
 	}()
@@ -48,7 +60,10 @@ func (s *EdgeIngestServer) setupHTTPServer() {
 
 func (s *EdgeIngestServer) handleSaveTelemetry(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		UserID string `json:"userId"`
+		UserID        string `json:"userId"`
+		FromUnixMs    int64  `json:"from_unix_ms,omitempty"`
+		ToUnixMs      int64  `json:"to_unix_ms,omitempty"`
+		ResourcesOnly bool   `json:"resources_only,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == "" {
 		http.Error(w, "Invalid request payload", http.StatusBadRequest)
@@ -58,41 +73,49 @@ func (s *EdgeIngestServer) handleSaveTelemetry(w http.ResponseWriter, r *http.Re
 		http.Error(w, "Invalid userId", http.StatusBadRequest)
 		return
 	}
+	hasRange := req.FromUnixMs != 0 || req.ToUnixMs != 0
+	if hasRange && (req.FromUnixMs <= 0 || req.ToUnixMs <= 0 || req.ToUnixMs < req.FromUnixMs) {
+		http.Error(w, "Invalid time range", http.StatusBadRequest)
+		return
+	}
 
 	s.flushPending(r.Context())
 
-	dirpath := filepath.Join(benchmarksDir, req.UserID)
+	dirpath := filepath.Join(s.benchDir(), req.UserID)
 	if err := os.MkdirAll(dirpath, 0755); err != nil {
 		slog.Error("Failed to create benchmark directory", "err", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
-	filename := fmt.Sprintf("edge_telemetry_%s.csv", req.UserID)
-	outPath := filepath.Join(dirpath, filename)
+	var filename, outPath string
+	if !req.ResourcesOnly {
+		filename = fmt.Sprintf("edge_telemetry_%s.csv", req.UserID)
+		outPath = filepath.Join(dirpath, filename)
 
-	file, err := os.Create(outPath)
-	if err != nil {
-		slog.Error("Failed to create CSV file", "err", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-	defer file.Close()
+		file, err := os.Create(outPath)
+		if err != nil {
+			slog.Error("Failed to create CSV file", "err", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		defer file.Close()
 
-	writer := csv.NewWriter(file)
-	if err := s.store.DumpEventsCSV(r.Context(), req.UserID, writer.Write); err != nil {
-		slog.Error("Failed to dump events", "err", err)
-		http.Error(w, "Failed to dump events", http.StatusInternalServerError)
-		return
-	}
-	writer.Flush()
-	if err := writer.Error(); err != nil {
-		slog.Error("Failed to flush CSV", "err", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
+		writer := csv.NewWriter(file)
+		if err := s.store.DumpEventsCSV(r.Context(), req.UserID, writer.Write); err != nil {
+			slog.Error("Failed to dump events", "err", err)
+			http.Error(w, "Failed to dump events", http.StatusInternalServerError)
+			return
+		}
+		writer.Flush()
+		if err := writer.Error(); err != nil {
+			slog.Error("Failed to flush CSV", "err", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
 
-	resourceName := fmt.Sprintf("resource_telemetry_%s.csv", req.UserID)
+	resourceName := "resource_telemetry.csv"
 	resourcePath := filepath.Join(dirpath, resourceName)
 	resourceFile, err := os.Create(resourcePath)
 	if err != nil {
@@ -102,7 +125,14 @@ func (s *EdgeIngestServer) handleSaveTelemetry(w http.ResponseWriter, r *http.Re
 	}
 	defer resourceFile.Close()
 	resourceWriter := csv.NewWriter(resourceFile)
-	if err := s.store.DumpResourceCSVForRun(r.Context(), req.UserID, resourceWriter.Write); err != nil {
+	if hasRange {
+		from := time.UnixMilli(req.FromUnixMs).UTC()
+		to := time.UnixMilli(req.ToUnixMs).UTC()
+		err = s.store.DumpResourceCSVForRange(r.Context(), from, to, resourceWriter.Write)
+	} else {
+		err = s.store.DumpResourceCSVForRun(r.Context(), req.UserID, resourceWriter.Write)
+	}
+	if err != nil {
 		slog.Error("Failed to dump resource samples", "err", err, "runId", req.UserID)
 		http.Error(w, "Failed to dump resource samples", http.StatusInternalServerError)
 		return
@@ -115,18 +145,25 @@ func (s *EdgeIngestServer) handleSaveTelemetry(w http.ResponseWriter, r *http.Re
 	}
 	slog.Info("Saved resource telemetry", "filename", resourceName, "userID", req.UserID)
 
-	processedPath := filepath.Join(dirpath, fmt.Sprintf("%s_processed.csv", req.UserID))
-	if err := metrics.ProcessEdgeCSV(outPath, processedPath); err != nil {
-		slog.Error("Failed to process edge telemetry", "err", err, "runId", req.UserID)
-	} else {
-		slog.Info("Processed edge telemetry", "runId", req.UserID, "path", processedPath)
-		writeClientEdgeCSV(dirpath, req.UserID)
+	respFilename := resourceName
+	if !req.ResourcesOnly {
+		processedPath := filepath.Join(dirpath, fmt.Sprintf("%s_processed.csv", req.UserID))
+		if err := metrics.ProcessEdgeCSV(outPath, processedPath); err != nil {
+			slog.Error("Failed to process edge telemetry", "err", err, "runId", req.UserID)
+		} else {
+			slog.Info("Processed edge telemetry", "runId", req.UserID, "path", processedPath)
+			writeClientEdgeCSV(dirpath, req.UserID)
+		}
+		slog.Info("Saved edge telemetry", "filename", filename, "userID", req.UserID)
+		respFilename = filename
 	}
 
-	slog.Info("Saved edge telemetry", "filename", filename, "userID", req.UserID)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"filename": filename})
+	json.NewEncoder(w).Encode(map[string]string{
+		"filename":          respFilename,
+		"resource_filename": resourceName,
+	})
 }
 
 func (s *EdgeIngestServer) handleSaveClientTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +180,7 @@ func (s *EdgeIngestServer) handleSaveClientTelemetry(w http.ResponseWriter, r *h
 		return
 	}
 
-	dirpath := filepath.Join(benchmarksDir, req.UserID)
+	dirpath := filepath.Join(s.benchDir(), req.UserID)
 	if err := os.MkdirAll(dirpath, 0755); err != nil {
 		slog.Error("Failed to create benchmark directory", "err", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -182,7 +219,7 @@ func writeClientEdgeCSV(dirpath, runID string) {
 }
 
 func (s *EdgeIngestServer) handleListBenchmarks(w http.ResponseWriter, r *http.Request) {
-	files, err := os.ReadDir(benchmarksDir)
+	files, err := os.ReadDir(s.benchDir())
 	if err != nil && !os.IsNotExist(err) {
 		slog.Error("Failed to read benchmarks directory", "err", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -207,7 +244,7 @@ func (s *EdgeIngestServer) handleListBenchmarkFiles(w http.ResponseWriter, r *ht
 		return
 	}
 
-	dirpath := filepath.Join(benchmarksDir, userId)
+	dirpath := filepath.Join(s.benchDir(), userId)
 	files, err := os.ReadDir(dirpath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -238,7 +275,7 @@ func (s *EdgeIngestServer) handleDownloadBenchmarkFile(w http.ResponseWriter, r 
 		return
 	}
 
-	outPath := filepath.Join(benchmarksDir, userId, filename)
+	outPath := filepath.Join(s.benchDir(), userId, filename)
 	if _, err := os.Stat(outPath); os.IsNotExist(err) {
 		http.Error(w, "File not found", http.StatusNotFound)
 		return

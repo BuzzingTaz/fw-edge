@@ -76,7 +76,7 @@ func (s *SQLiteStorage) InsertResourceSample(ctx context.Context, sample Resourc
 			power_mw, cpu_clock_mhz, gpu_clock_mhz, emc_clock_mhz,
 			jetson_stats_ok, stats_source
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, sample.MeasTime, sample.NodeID, sample.CPUPercent, sample.MemoryPercent,
+	`, sample.MeasTime.UTC(), sample.NodeID, sample.CPUPercent, sample.MemoryPercent,
 		floatOrNil(sample.GPUPercent), floatOrNil(sample.RAMUsedMB), floatOrNil(sample.RAMTotalMB),
 		floatOrNil(sample.TemperatureC), floatOrNil(sample.GPUTemperatureC), floatOrNil(sample.PowerMW),
 		floatOrNil(sample.CPUClockMHz), floatOrNil(sample.GPUClockMHz), floatOrNil(sample.EMCClockMHz),
@@ -132,7 +132,7 @@ func (s *SQLiteStorage) InsertMeasureEvents(ctx context.Context, events []*pb.Me
 			payloadStr = string(encoded)
 		}
 
-		_, err := stmt.ExecContext(ctx, e.MeasTime.AsTime(), e.UserId, e.TaskId, e.EventType, e.ServiceName, payloadStr)
+		_, err := stmt.ExecContext(ctx, e.MeasTime.AsTime().UTC(), e.UserId, e.TaskId, e.EventType, e.ServiceName, payloadStr)
 		if err != nil {
 			tx.Rollback()
 			return fmt.Errorf("failed to insert event: %w", err)
@@ -185,16 +185,13 @@ func (s *SQLiteStorage) DumpEventsCSV(ctx context.Context, userID string, w func
 	return rows.Err()
 }
 
-func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string, w func([]string) error) error {
-	header := []string{
-		"meas_time", "node_id", "cpu_percent", "memory_percent", "gpu_percent",
-		"ram_used_mb", "ram_total_mb", "temperature_c", "gpu_temperature_c", "power_mw",
-		"cpu_clock_mhz", "gpu_clock_mhz", "emc_clock_mhz", "jetson_stats_ok", "stats_source",
-	}
-	if err := w(header); err != nil {
-		return err
-	}
+var resourceCSVHeader = []string{
+	"meas_time", "node_id", "cpu_percent", "memory_percent", "gpu_percent",
+	"ram_used_mb", "ram_total_mb", "temperature_c", "gpu_temperature_c", "power_mw",
+	"cpu_clock_mhz", "gpu_clock_mhz", "emc_clock_mhz", "jetson_stats_ok", "stats_source",
+}
 
+func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string, w func([]string) error) error {
 	// MIN/MAX drop the column's datetime type, so the driver returns text.
 	var fromRaw, toRaw sql.NullString
 	err := s.db.QueryRowContext(ctx, `
@@ -208,7 +205,7 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		return fmt.Errorf("failed to query run time span: %w", err)
 	}
 	if !fromRaw.Valid || !toRaw.Valid || fromRaw.String == "" || toRaw.String == "" {
-		return nil
+		return w(resourceCSVHeader)
 	}
 	from, err := parseSQLiteTime(fromRaw.String)
 	if err != nil {
@@ -219,6 +216,19 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		return fmt.Errorf("failed to parse run end %q: %w", toRaw.String, err)
 	}
 
+	return s.DumpResourceCSVForRange(ctx, from.Add(-2*time.Second), to.Add(2*time.Second), w)
+}
+
+func (s *SQLiteStorage) DumpResourceCSVForRange(ctx context.Context, from, to time.Time, w func([]string) error) error {
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	if toUTC.Before(fromUTC) {
+		return fmt.Errorf("invalid resource time range: end %s before start %s", toUTC.Format(time.RFC3339Nano), fromUTC.Format(time.RFC3339Nano))
+	}
+	if err := w(resourceCSVHeader); err != nil {
+		return err
+	}
+
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT meas_time, node_id, cpu_percent, memory_percent, gpu_percent,
 			ram_used_mb, ram_total_mb, temperature_c, gpu_temperature_c, power_mw,
@@ -226,7 +236,7 @@ func (s *SQLiteStorage) DumpResourceCSVForRun(ctx context.Context, userID string
 		FROM resource_samples
 		WHERE meas_time >= ? AND meas_time <= ?
 		ORDER BY meas_time, node_id
-	`, from.Add(-2*time.Second), to.Add(2*time.Second))
+	`, fromUTC, toUTC)
 	if err != nil {
 		return fmt.Errorf("failed to query resource samples: %w", err)
 	}

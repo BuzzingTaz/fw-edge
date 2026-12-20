@@ -29,9 +29,10 @@ var (
 )
 
 type EdgeIngestServer struct {
-	edgeNC    *nats.Conn
-	centralNC *nats.Conn
-	store     storage.TelemetryStorage
+	edgeNC        *nats.Conn
+	centralNC     *nats.Conn
+	store         storage.TelemetryStorage
+	benchmarksDir string
 
 	mu    sync.Mutex
 	batch []*pb.MeasureEvent
@@ -154,9 +155,9 @@ func (s *EdgeIngestServer) ingestResource(ctx context.Context, msg *nats.Msg) {
 		return
 	}
 
-	measuredAt := time.Now()
+	measuredAt := time.Now().UTC()
 	if metrics.SampleUnixMs > 0 {
-		measuredAt = time.UnixMilli(metrics.SampleUnixMs)
+		measuredAt = time.UnixMilli(metrics.SampleUnixMs).UTC()
 	}
 	sample := storage.ResourceSample{
 		MeasTime:        measuredAt,

@@ -84,6 +84,8 @@ services:
     environment:
       APP_ID: video_inference_dqn
       COMPONENT_ID: benchmark
+      FW_MAIN_ADDR: ${FW_MAIN_ADDR:-}
+      EDGE_INGEST_URL: ${EDGE_INGEST_URL:-}
       FW_ENDPOINTS_SCHEDULER: ${FW_ENDPOINTS_SCHEDULER:-}
       RUN_ID: ${RUN_ID:-}
       STREAMS: ${STREAMS:-10}

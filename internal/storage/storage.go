@@ -32,6 +32,7 @@ type TelemetryStorage interface {
 	InsertResourceSample(ctx context.Context, sample ResourceSample) error
 	DumpEventsCSV(ctx context.Context, userID string, w func([]string) error) error
 	DumpResourceCSVForRun(ctx context.Context, userID string, w func([]string) error) error
+	DumpResourceCSVForRange(ctx context.Context, from, to time.Time, w func([]string) error) error
 	ClearEvents(ctx context.Context) error
 	Close() error
 }
