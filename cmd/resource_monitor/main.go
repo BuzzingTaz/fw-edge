@@ -24,11 +24,20 @@ var (
 	interval *time.Duration
 )
 
+func defaultInterval() time.Duration {
+	if raw := os.Getenv("MONITOR_INTERVAL"); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 1 * time.Second
+}
+
 func init() {
 	godotenv.Load()
 	natsURL = flag.String("nats-url", "nats://localhost:4222", "Edge Nats server URL")
 	nodeID = flag.String("node-id", os.Getenv("NODE_ID"), "Unique ID of this edge node")
-	interval = flag.Duration("interval", 1*time.Second, "Interval to publish metrics")
+	interval = flag.Duration("interval", defaultInterval(), "Interval to publish metrics")
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
